@@ -82,6 +82,27 @@ local ROSTER = {
 local IS_BOSS = {}           -- MobType -> true (fast membership test in the loop)
 for _, b in ipairs(ROSTER) do IS_BOSS[b.id] = true end
 
+-- capped (limited-stock) drops. Some bosses carry a drop with a per-server cap
+-- (def.drops[*].capped == true, e.g. Escanor->Rhitta, Tusk->TuskPet). The live
+-- remaining count is the ReplicatedStorage attribute <itemId>Left; 0 means that
+-- item is tapped out on this server (the boss still spawns & drops other things,
+-- but not that one). We surface it in the panel's boss rows so you can tell at a
+-- glance whether a server still has stock -- WITHOUT waiting for the boss to spawn.
+local CAPPED = {}            -- [MobType] = itemId
+pcall(function()
+    local Mobs = require(game:GetService("ReplicatedStorage").Modules.Data.Mobs)
+    for _, b in ipairs(ROSTER) do
+        local def = Mobs.GetByName(b.id)
+        if def and type(def.drops) == "table" then
+            for _, drop in ipairs(def.drops) do
+                if type(drop) == "table" and drop.capped and drop.itemId then
+                    CAPPED[b.id] = drop.itemId ; break
+                end
+            end
+        end
+    end
+end)
+
 -- ---------------------------------------------------------------- config
 local CFG_FILE = "XuanBossStick.json"
 local S = {
@@ -716,6 +737,59 @@ local function setupDropAlert()
 end
 pcall(setupDropAlert)
 
+-- ---------------------------------------------------------------- server hop
+-- Capped drops (Rhitta/TuskPet) are PER-SERVER: once <item>Left hits 0 the item
+-- won't drop on this server again. Hopping to a fresh server gives a new stock
+-- pool -- and an emptier/newer server is likelier to still have full stock, since
+-- fewer people have farmed the boss there. We read the public server list (a
+-- read-only Roblox web API) and teleport to the least-populated server that isn't
+-- this one. The teleport itself is the player's own ordinary action.
+local TeleportService = game:GetService("TeleportService")
+local function findHopTarget()
+    local req = request or http_request
+    if not req then return nil, "no http" end
+    local placeId = game.PlaceId
+    local best, cursor = nil, ""
+    for _ = 1, 4 do                              -- scan a few pages, stop early once empty enough
+        local url = "https://games.roblox.com/v1/games/" .. placeId
+            .. "/servers/Public?sortOrder=Asc&limit=100"
+            .. (cursor ~= "" and ("&cursor=" .. cursor) or "")
+        local ok, res = pcall(req, { Url = url, Method = "GET" })
+        if not ok or type(res) ~= "table" or not res.Body then break end
+        local okj, data = pcall(function() return HttpService:JSONDecode(res.Body) end)
+        if not okj or type(data) ~= "table" or type(data.data) ~= "table" then break end
+        for _, s in ipairs(data.data) do
+            if s.id ~= game.JobId and (s.playing or 0) < (s.maxPlayers or 99) then
+                if not best or (s.playing or 0) < best.playing then
+                    best = { id = s.id, playing = s.playing or 0 }
+                end
+            end
+        end
+        if best and best.playing <= 1 then break end   -- empty enough; no need to page further
+        cursor = data.nextPageCursor or ""
+        if cursor == "" then break end
+    end
+    if best then return best.id end
+    return nil, "no server found"
+end
+HUB.findHopTarget = findHopTarget
+local hopping = false
+local function serverHop()
+    if hopping then return false, "busy" end
+    hopping = true
+    local target = findHopTarget()
+    local ok = pcall(function()
+        if target then
+            TeleportService:TeleportToPlaceInstance(game.PlaceId, target, LP)
+        else
+            TeleportService:Teleport(game.PlaceId, LP)       -- fallback: let matchmaking pick
+        end
+    end)
+    if not ok then hopping = false end                       -- on success we teleport away
+    return ok
+end
+HUB.serverHop = serverHop
+
 -- ---------------------------------------------------------------- GUI (native skin)
 local _guiOk, _guiErr = pcall(function()
     -- resolve a GUI host. gethui() is preferred (hidden from game scripts,
@@ -848,7 +922,7 @@ local _guiOk, _guiErr = pcall(function()
     gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
     gui.Parent = host
 
-    local WIN_W, WIN_H = 440, 822
+    local WIN_W, WIN_H = 440, 852
     local win = Instance.new("Frame")
     win.Name = "Win"
     win.Size = UDim2.fromOffset(WIN_W, WIN_H)
@@ -928,7 +1002,7 @@ local _guiOk, _guiErr = pcall(function()
                 }):Play()
             end
         end
-        return r, setState, (tog or r)
+        return r, setState, (tog or r), hintL
     end
 
     -- fixed top controls panel
@@ -1097,7 +1171,7 @@ local _guiOk, _guiErr = pcall(function()
     -- scroll list of per-boss toggles
     local body = Instance.new("ScrollingFrame")
     body.Name = "Body"
-    body.Size = UDim2.new(1, -28, 0, 160)
+    body.Size = UDim2.new(1, -28, 0, 112)
     body.Position = UDim2.fromOffset(14, 648)
     body.BackgroundTransparency = 1
     body.BorderSizePixel = 0
@@ -1112,8 +1186,11 @@ local _guiOk, _guiErr = pcall(function()
     Instance.new("UIPadding", body).PaddingRight = UDim.new(0, 8)
 
     local setters = {}       -- id -> setState
+    HUB.cappedHints = {}     -- {upd=fn} per capped boss row; polled live below
+    local RS_cap = game:GetService("ReplicatedStorage")
     for i, b in ipairs(ROSTER) do
-        local r, setState, btn = newRow(body, b.name, "Lv " .. tostring(b.lv))
+        local baseHint = "Lv " .. tostring(b.lv)
+        local r, setState, btn, hintL = newRow(body, b.name, baseHint)
         r.Size = UDim2.new(1, -8, 0, 62)
         r.LayoutOrder = i
         setState(bossOn(b.id))
@@ -1121,6 +1198,30 @@ local _guiOk, _guiErr = pcall(function()
         btn.MouseButton1Click:Connect(function()
             S.enabled[b.id] = not bossOn(b.id)
             setState(bossOn(b.id)) ; saveCfg()
+        end)
+        -- capped-drop bosses: append live "<item>: N left" to the Lv hint so it is
+        -- visible whenever the panel is open -- even at 0, and even if the boss is
+        -- not currently spawned (that was the point: decide to hop before it spawns).
+        local cid = CAPPED[b.id]
+        if cid and hintL then
+            local function upd()
+                if not (hintL and hintL.Parent) then return end
+                local n = RS_cap:GetAttribute(cid .. "Left")
+                hintL.Text = baseHint .. "   \xe2\x80\xa2  " .. cid .. ": "
+                    .. (typeof(n) == "number" and tostring(n) or "?") .. " left"
+            end
+            upd()
+            HUB.cappedHints[#HUB.cappedHints + 1] = { upd = upd }
+        end
+    end
+    -- keep the capped counts live. They change rarely (only when someone gets the
+    -- drop), so a slow poll is plenty and avoids leaking attribute-signal connections.
+    if #HUB.cappedHints > 0 then
+        task.spawn(function()
+            while _G.XuanBossStick and _G.XuanBossStick.gen == GEN do
+                for _, e in ipairs(HUB.cappedHints) do pcall(e.upd) end
+                task.wait(2)
+            end
         end)
     end
     allOnB.MouseButton1Click:Connect(function()
@@ -1130,6 +1231,54 @@ local _guiOk, _guiErr = pcall(function()
     allOffB.MouseButton1Click:Connect(function()
         for _, b in ipairs(ROSTER) do S.enabled[b.id] = false ; if setters[b.id] then setters[b.id](false) end end
         saveCfg()
+    end)
+
+    -- capped-stock summary, pinned right above the Hop button so you can read the
+    -- "0 left" and hop in one glance (no scrolling the boss list). Number is RED
+    -- when gone (= hop) and GREEN when stock remains. Updated by the poll loop.
+    local capSummary = Instance.new("TextLabel")
+    capSummary.Name = "CapSummary"
+    capSummary.BackgroundTransparency = 1
+    capSummary.RichText = true
+    capSummary.Size = UDim2.new(1, -28, 0, 24)
+    capSummary.Position = UDim2.fromOffset(14, 764)
+    capSummary.TextXAlignment = Enum.TextXAlignment.Center
+    capSummary.TextSize = 16
+    capSummary.TextColor3 = titleColor or Color3.fromRGB(244, 246, 234)
+    if labelFont then capSummary.FontFace = labelFont end
+    capSummary.Text = ""
+    capSummary.Parent = win
+    local function updCapSummary()
+        if not (capSummary and capSummary.Parent) then return end
+        local parts = {}
+        for _, b in ipairs(ROSTER) do
+            local cid = CAPPED[b.id]
+            if cid then
+                local n = RS_cap:GetAttribute(cid .. "Left")
+                local num = (typeof(n) == "number") and n or nil
+                local col = (num == 0) and "#ff7a7a" or "#8fe36b"
+                parts[#parts + 1] = cid .. ': <font color="' .. col .. '">'
+                    .. (num and tostring(num) or "?") .. "</font> left"
+            end
+        end
+        capSummary.Text = (#parts > 0) and table.concat(parts, "    \xe2\x80\xa2    ") or ""
+        capSummary.Visible = #parts > 0
+    end
+    updCapSummary()
+    HUB.cappedHints[#HUB.cappedHints + 1] = { upd = updCapSummary }   -- picked up by the poll loop
+
+    -- server hop button (bottom): jump to a fresh server for new capped-drop stock
+    local hopB = nativeBtn(win, "Hop to fresh server", UDim2.new(1, -28, 0, 40), UDim2.fromOffset(14, 796))
+    local hopLbl = hopB:FindFirstChild("Text", true) or hopB:FindFirstChildWhichIsA("TextLabel", true)
+    hopB.MouseButton1Click:Connect(function()
+        if hopLbl then hopLbl.Text = "Finding a server..." end
+        task.spawn(function()
+            local ok = HUB.serverHop and HUB.serverHop()
+            if not ok and hopLbl then                       -- on success the client teleports away
+                hopLbl.Text = "Hop failed"
+                task.delay(2, function() if hopLbl and hopLbl.Parent then hopLbl.Text = "Hop to fresh server" end end)
+            end
+        end)
     end)
 
     -- minimized state: clone the game's OWN HUD "Menu" button and relabel it
