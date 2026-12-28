@@ -83,25 +83,45 @@ local IS_BOSS = {}           -- MobType -> true (fast membership test in the loo
 for _, b in ipairs(ROSTER) do IS_BOSS[b.id] = true end
 
 -- capped (limited-stock) drops. Some bosses carry a drop with a per-server cap
--- (def.drops[*].capped == true, e.g. Escanor->Rhitta, Tusk->TuskPet). The live
+-- (def.drops[*].capped == true, e.g. Escanor/"Sin of Pride" -> Rhitta). The live
 -- remaining count is the ReplicatedStorage attribute <itemId>Left; 0 means that
 -- item is tapped out on this server (the boss still spawns & drops other things,
 -- but not that one). We surface it in the panel's boss rows so you can tell at a
 -- glance whether a server still has stock -- WITHOUT waiting for the boss to spawn.
 local CAPPED = {}            -- [MobType] = itemId
-pcall(function()
-    local Mobs = require(game:GetService("ReplicatedStorage").Modules.Data.Mobs)
-    for _, b in ipairs(ROSTER) do
-        local def = Mobs.GetByName(b.id)
-        if def and type(def.drops) == "table" then
-            for _, drop in ipairs(def.drops) do
-                if type(drop) == "table" and drop.capped and drop.itemId then
-                    CAPPED[b.id] = drop.itemId ; break
+do
+    local RS = game:GetService("ReplicatedStorage")
+    -- Requiring the Mobs ModuleScript can fail two different ways right after you
+    -- land on a server, and both leave CAPPED empty so the stock readout silently
+    -- vanishes: (1) the Data modules may not have replicated yet, and (2) some
+    -- executor identities intermittently refuse the require ("Cannot require a
+    -- non-RobloxScript module"). A single pcall'd require loses to either. Retry a
+    -- handful of times -- on the normal path it succeeds on the first try (no
+    -- delay); it only ever waits when the data really isn't ready.
+    local Mobs
+    for _ = 1, 12 do
+        local ok, m = pcall(function()
+            return require(RS:WaitForChild("Modules", 5)
+                             :WaitForChild("Data", 5)
+                             :WaitForChild("Mobs", 5))
+        end)
+        if ok and type(m) == "table" then Mobs = m ; break end
+        task.wait(0.4)
+    end
+    if Mobs then
+        for _, b in ipairs(ROSTER) do
+            -- GetByName matches the MobType id (b.id), not the display name.
+            local okDef, def = pcall(Mobs.GetByName, b.id)
+            if okDef and def and type(def.drops) == "table" then
+                for _, drop in ipairs(def.drops) do
+                    if type(drop) == "table" and drop.capped and drop.itemId then
+                        CAPPED[b.id] = drop.itemId ; break
+                    end
                 end
             end
         end
     end
-end)
+end
 
 -- ---------------------------------------------------------------- config
 local CFG_FILE = "XuanBossStick.json"
@@ -117,6 +137,7 @@ local S = {
     webhookOn = false,       -- ping a Discord webhook on Divine+ loot; default OFF (sends data out, opt-in)
     webhookUrl = "",         -- the Discord webhook URL to POST to
     espOn = false,           -- outline bosses once awake; default OFF (client-only visual, opt-in)
+    deepScan = false,        -- force-stream far bosses so ESP reaches past the stream radius; default OFF (perf cost, opt-in)
 }
 local function bossOn(id)
     local v = S.enabled[id]
@@ -142,6 +163,7 @@ local function loadCfg()
                 if data.webhookOn ~= nil then S.webhookOn = data.webhookOn and true or false end
                 if type(data.webhookUrl) == "string" then S.webhookUrl = data.webhookUrl end
                 if data.espOn ~= nil then S.espOn = data.espOn and true or false end
+                if data.deepScan ~= nil then S.deepScan = data.deepScan and true or false end
                 if type(data.enabled) == "table" then S.enabled = data.enabled end
             end
         end
@@ -409,10 +431,62 @@ local function espBuild(m, mt)
     return HUB.esp[m]
 end
 
+-- Deep scan: the map uses StreamingEnabled (target radius ~768). In practice the
+-- Alive.Mobs container stays replicated well past that (measured present at ~950-
+-- 2900 studs), but at extreme range a boss CAN still stream out and lose its ESP.
+-- We force-stream around likely spots so far bosses stay loaded. Three position
+-- sources, because roaming bosses and arena bosses behave very differently:
+--   * workspace.BossTimerAnchors -- the world-boss arena anchor(s). Measured: ONE
+--     Part, for the timed world boss (Escanor). It never streams out, so Escanor
+--     shows from anywhere -- but it covers only that one arena.
+--   * the last place we saw each boss (cached below). Roaming bosses (Cairn Warden,
+--     Raider Captain, ...) have NO anchor and NO position registry, so this is the
+--     only thing that keeps them loaded -- and only AFTER we have seen them once.
+--   * a ring around the player (in deepStreamTargets) -- a best-effort attempt to
+--     pull a roamer we have NOT seen yet into range before we walk onto it.
+-- RequestStreamAroundAsync is fire-and-forget: in some executor contexts the call
+-- never "returns", so awaiting it would hang the ESP loop.
+HUB.bossPos = HUB.bossPos or {}      -- [MobType] = last-known Vector3
+local function forceStream(pos)
+    task.spawn(function() pcall(function() LP:RequestStreamAroundAsync(pos, 2) end) end)
+end
+local function deepStreamTargets()
+    local pts = {}
+    -- the single world-boss arena anchor (measured: BossTimerAnchors holds ONE Part):
+    -- the one always-reliable far rescue, which is why Escanor shows from across the
+    -- map but a roamer like the Cairn Warden does not.
+    local anchors = workspace:FindFirstChild("BossTimerAnchors")
+    if anchors then
+        for _, a in ipairs(anchors:GetChildren()) do
+            if a:IsA("BasePart") then pts[#pts + 1] = a.Position end
+        end
+    end
+    -- every boss we have ever seen (roamers included): keep their last spot loaded
+    for _, p in pairs(HUB.bossPos) do pts[#pts + 1] = p end
+    -- a ring around us: roaming bosses have no anchor and no position registry (Spawns
+    -- is just the player start), so to catch one we have NOT seen yet we ask the server
+    -- to load the map out to ~2.2k studs in every direction. Best-effort -- the server
+    -- can clamp how far it will replicate, so this widens range, it does not guarantee.
+    local _, hrp = charParts()
+    if hrp then
+        local P = hrp.Position
+        for i = 0, 7 do
+            local a = i * (math.pi / 4)
+            pts[#pts + 1] = P + Vector3.new(math.cos(a) * 2200, 0, math.sin(a) * 2200)
+        end
+    end
+    return pts
+end
+
 task.spawn(function()
     while _G.XuanBossStick and _G.XuanBossStick.gen == GEN do
         task.wait(0.25)
         if not S.espOn then espClearAll() ; continue end
+        -- force-stream far bosses (throttled; the request is a server round-trip)
+        if S.deepScan and (os.clock() - (HUB.lastDeep or 0) > 1.5) then
+            HUB.lastDeep = os.clock()
+            for _, p in ipairs(deepStreamTargets()) do forceStream(p) end
+        end
         local _, hrp = charParts()
         local alive = workspace:FindFirstChild("Alive")
         local mobs = alive and alive:FindFirstChild("Mobs")
@@ -423,12 +497,22 @@ task.spawn(function()
         if not mobs then continue end
         for _, m in ipairs(mobs:GetChildren()) do
             if m:IsA("Model") then
+                -- Cache the spot of EVERY roster boss we see -- even a dormant one or the
+                -- server's lightweight placeholder -- not only the ones that currently earn
+                -- an outline. This is what hands a roaming boss deep-scan persistence: once
+                -- seen, its last position keeps getting force-streamed, so it stays loaded
+                -- (and keeps its ESP) instead of vanishing the moment it drifts out of range.
+                local mt0 = m:GetAttribute("MobType")
+                if mt0 and IS_BOSS[mt0] then
+                    local r0 = bossRoot(m)
+                    if r0 then HUB.bossPos[mt0] = r0.Position end
+                end
                 local ok, mt = espEligible(m)
                 if ok then
                     local o = HUB.esp[m] or espBuild(m, mt)
+                    local root = bossRoot(m)
                     if o.infoL then
                         local lv = espLvById[mt]
-                        local root = bossRoot(m)
                         local dist = (hrp and root) and math.floor((root.Position - hrp.Position).Magnitude) or nil
                         o.infoL.Text = (lv and ("Lv " .. lv) or "Boss")
                             .. (dist and ("  \xe2\x80\xa2  " .. dist .. "m") or "")
@@ -738,54 +822,70 @@ end
 pcall(setupDropAlert)
 
 -- ---------------------------------------------------------------- server hop
--- Capped drops (Rhitta/TuskPet) are PER-SERVER: once <item>Left hits 0 the item
--- won't drop on this server again. Hopping to a fresh server gives a new stock
--- pool -- and an emptier/newer server is likelier to still have full stock, since
--- fewer people have farmed the boss there. We read the public server list (a
--- read-only Roblox web API) and teleport to the least-populated server that isn't
--- this one. The teleport itself is the player's own ordinary action.
-local TeleportService = game:GetService("TeleportService")
+-- Server hop. NOTE: the capped-drop stock (Rhitta/TuskPet "<item>Left") is GLOBAL,
+-- shared across every server -- the admin "Remove copies" panel literally says the
+-- count moves "across all servers". So hopping does NOT reset the stock; 0 left
+-- means globally sold out. The button survives only as a plain server switch: jump
+-- to a fresh (emptier) instance for less-crowded boss spawns / to escape lag.
+--
+-- We join the game's OWN way, not a raw TeleportToPlaceInstance. A raw teleport
+-- drops you on the Select-Character screen; the game's server list fires a
+-- server-authoritative join ({Action="Join", Server=<key>} on the "Servers" net
+-- request) whose confirm text reads "your character comes with you" -- the SERVER
+-- teleports us with the current character, so we land straight in the map. The
+-- "Servers" list (read-only) gives each server a key K ("F2_<jobId>"), player
+-- count N, cap M, a here flag H and its world W.
+local RS_hop = game:GetService("ReplicatedStorage")
+local function serversReq()
+    if not HUB.serversReq then
+        pcall(function()
+            HUB.serversReq = require(RS_hop.Modules.Packages.NetRay):RegisterRequestEvent("Servers", { timeout = 20 })
+        end)
+    end
+    return HUB.serversReq
+end
+-- read-only: fetch the server list and pick the emptiest OPEN one that isn't this
+-- server. Safe to call without hopping (used for the dry-run check).
 local function findHopTarget()
-    local req = request or http_request
-    if not req then return nil, "no http" end
-    local placeId = game.PlaceId
-    local best, cursor = nil, ""
-    for _ = 1, 4 do                              -- scan a few pages, stop early once empty enough
-        local url = "https://games.roblox.com/v1/games/" .. placeId
-            .. "/servers/Public?sortOrder=Asc&limit=100"
-            .. (cursor ~= "" and ("&cursor=" .. cursor) or "")
-        local ok, res = pcall(req, { Url = url, Method = "GET" })
-        if not ok or type(res) ~= "table" or not res.Body then break end
-        local okj, data = pcall(function() return HttpService:JSONDecode(res.Body) end)
-        if not okj or type(data) ~= "table" or type(data.data) ~= "table" then break end
-        for _, s in ipairs(data.data) do
-            if s.id ~= game.JobId and (s.playing or 0) < (s.maxPlayers or 99) then
-                if not best or (s.playing or 0) < best.playing then
-                    best = { id = s.id, playing = s.playing or 0 }
-                end
+    local req = serversReq()
+    if not req then return nil, "no net" end
+    local done, res = false, nil
+    local ok = pcall(function()
+        req:Request({ Action = "List", World = nil })
+            :andThen(function(r) res = r ; done = true end)
+            :catch(function() done = true end)
+    end)
+    if not ok then return nil, "list failed" end
+    local t0 = os.clock()
+    while not done and os.clock() - t0 < 8 do task.wait(0.1) end
+    if type(res) ~= "table" or type(res.Servers) ~= "table" then return nil, "no list" end
+    local best
+    for _, s in ipairs(res.Servers) do
+        if not s.H and (s.N or 0) < (s.M or 20) then
+            if not best or (s.N or 0) < best.N then
+                best = { K = s.K, N = s.N or 0, W = s.W }
             end
         end
-        if best and best.playing <= 1 then break end   -- empty enough; no need to page further
-        cursor = data.nextPageCursor or ""
-        if cursor == "" then break end
     end
-    if best then return best.id end
-    return nil, "no server found"
+    if best and best.K then return best.K, best.W end
+    return nil, "no open server"
 end
 HUB.findHopTarget = findHopTarget
 local hopping = false
 local function serverHop()
     if hopping then return false, "busy" end
     hopping = true
-    local target = findHopTarget()
+    local targetK, world = findHopTarget()
+    if not targetK then hopping = false ; return false, "no server" end
     local ok = pcall(function()
-        if target then
-            TeleportService:TeleportToPlaceInstance(game.PlaceId, target, LP)
-        else
-            TeleportService:Teleport(game.PlaceId, LP)       -- fallback: let matchmaking pick
-        end
+        -- show the game's native travel cover so the hop looks/behaves like the in-game
+        -- Travel->JOIN, then fire the server-authoritative join (lands straight in map).
+        pcall(function()
+            require(RS_hop.Modules.Controllers.FloorTravelScreen).Cover(world or "Floor2")
+        end)
+        HUB.serversReq:Request({ Action = "Join", Server = targetK })
     end)
-    if not ok then hopping = false end                       -- on success we teleport away
+    if not ok then hopping = false end                       -- on success the server teleports us away
     return ok
 end
 HUB.serverHop = serverHop
@@ -922,7 +1022,10 @@ local _guiOk, _guiErr = pcall(function()
     gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
     gui.Parent = host
 
-    local WIN_W, WIN_H = 440, 852
+    -- two columns: controls on the left, the boss picker (tall) on the right.
+    local WIN_W, WIN_H = 770, 712
+    local COL_L_W = 372              -- left column (controls) width
+    local COL_R_X, COL_R_W = 400, 356 -- right column (boss list) x + width
     local win = Instance.new("Frame")
     win.Name = "Win"
     win.Size = UDim2.fromOffset(WIN_W, WIN_H)
@@ -941,6 +1044,11 @@ local _guiOk, _guiErr = pcall(function()
             -- Transparency 1); force them opaque so the panel actually shows.
             img.ImageTransparency = 0
             img.Visible = true
+            -- stretch the 9-slice chrome to fill the window at whatever size (so the
+            -- wider two-column box still gets a full background, not the old 440 one).
+            img.AnchorPoint = Vector2.zero
+            img.Position = UDim2.fromScale(0, 0)
+            img.Size = UDim2.fromScale(1, 1)
             for _, s in ipairs(img:GetChildren()) do
                 if s:IsA("LuaSourceContainer") then s:Destroy() end
             end
@@ -1005,17 +1113,74 @@ local _guiOk, _guiErr = pcall(function()
         return r, setState, (tog or r), hintL
     end
 
-    -- fixed top controls panel
-    local top = Instance.new("Frame")
+    -- a game-Settings-style section card: same 9-slice chrome as the window + a
+    -- bold Title, a gray subtitle, a hairline rule, and a Rows box to hold controls.
+    -- Fixed height (caller passes it) so layout is deterministic -- cloned native
+    -- rows have their own quirks and AutomaticSize fights them.
+    local SEC_PADX = 16
+    local function section(parent, order, titleTxt, subTxt, cardH)
+        local card = Instance.new("Frame")
+        card.Name = "Sec_" .. (titleTxt:gsub("%s", ""))
+        card.BackgroundTransparency = 1
+        card.LayoutOrder = order or 0
+        card.Size = UDim2.new(1, 0, 0, cardH)
+        card.Parent = parent
+        local f = fillTpl:Clone() ; f.Name = "Fill" ; stripScripts(f)
+        local e = edgeTpl:Clone() ; e.Name = "Edge" ; stripScripts(e)
+        for _, img in ipairs({ f, e }) do
+            img.ImageTransparency = 0 ; img.Visible = true
+            img.AnchorPoint = Vector2.zero ; img.Position = UDim2.fromScale(0, 0)
+            img.Size = UDim2.fromScale(1, 1) ; img.Parent = card
+        end
+        local tl = Instance.new("TextLabel")
+        tl.BackgroundTransparency = 1
+        tl.Position = UDim2.fromOffset(SEC_PADX, 9) ; tl.Size = UDim2.new(1, -SEC_PADX * 2, 0, 24)
+        tl.TextXAlignment = Enum.TextXAlignment.Left ; tl.Text = titleTxt
+        tl.TextColor3 = titleColor or Color3.fromRGB(244, 246, 234) ; tl.TextSize = 19
+        if labelFont then tl.FontFace = labelFont end
+        tl.Parent = card
+        local dl = Instance.new("TextLabel")
+        dl.BackgroundTransparency = 1
+        dl.Position = UDim2.fromOffset(SEC_PADX, 33) ; dl.Size = UDim2.new(1, -SEC_PADX * 2, 0, 16)
+        dl.TextXAlignment = Enum.TextXAlignment.Left ; dl.Text = subTxt or ""
+        dl.TextColor3 = hintColor ; dl.TextSize = 14
+        if labelFont then dl.FontFace = labelFont end
+        dl.Parent = card
+        local rule = Instance.new("Frame")
+        rule.Name = "Rule" ; rule.BorderSizePixel = 0
+        rule.BackgroundColor3 = hintColor ; rule.BackgroundTransparency = 0.72
+        rule.Position = UDim2.fromOffset(SEC_PADX, 54) ; rule.Size = UDim2.new(1, -SEC_PADX * 2, 0, 1)
+        rule.Parent = card
+        local rows = Instance.new("Frame")
+        rows.Name = "Rows" ; rows.BackgroundTransparency = 1
+        rows.Position = UDim2.fromOffset(SEC_PADX, 62) ; rows.Size = UDim2.new(1, -SEC_PADX * 2, 1, -70)
+        rows.Parent = card
+        return card, rows
+    end
+
+    -- LEFT COLUMN: a scroll of section cards (controls grouped like the game's Settings)
+    local top = Instance.new("ScrollingFrame")
     top.Name = "Top"
-    top.Size = UDim2.new(1, -28, 0, 582)
+    top.Size = UDim2.fromOffset(COL_L_W, 636)
     top.Position = UDim2.fromOffset(14, 58)
     top.BackgroundTransparency = 1
+    top.BorderSizePixel = 0
+    top.ScrollBarThickness = 5
+    top.ScrollBarImageTransparency = 0.35
+    top.CanvasSize = UDim2.new()
+    top.AutomaticCanvasSize = Enum.AutomaticSize.Y
     top.Parent = win
+    local topLay = Instance.new("UIListLayout")
+    topLay.Padding = UDim.new(0, 12)
+    topLay.SortOrder = Enum.SortOrder.LayoutOrder
+    topLay.Parent = top
+    Instance.new("UIPadding", top).PaddingRight = UDim.new(0, 8)
+
+    local combatCard, combatRows = section(top, 1, "Combat", "Stick to the boss, parry & dodge", 278)
 
     -- master toggle
-    local mRow, mSet, mBtn = newRow(top, "Stick to Boss", "Glue to the boss; beat stun / knockback")
-    mRow.Size = UDim2.new(1, 0, 0, 56)
+    local mRow, mSet, mBtn = newRow(combatRows, "Stick to Boss", "Glue to the boss; beat stun / knockback")
+    mRow.Size = UDim2.new(1, 0, 0, 50)
     mRow.Position = UDim2.fromOffset(0, 0)
     mSet(S.stickOn)
     mBtn.MouseButton1Click:Connect(function()
@@ -1023,56 +1188,71 @@ local _guiOk, _guiErr = pcall(function()
     end)
 
     -- auto parry toggle
-    local pRow, pSet, pBtn = newRow(top, "Auto Parry", "Auto-parry parryable attacks (red)")
-    pRow.Size = UDim2.new(1, 0, 0, 56)
-    pRow.Position = UDim2.fromOffset(0, 58)
+    local pRow, pSet, pBtn = newRow(combatRows, "Auto Parry", "Auto-parry parryable attacks (red)")
+    pRow.Size = UDim2.new(1, 0, 0, 50)
+    pRow.Position = UDim2.fromOffset(0, 52)
     pSet(S.autoParry)
     pBtn.MouseButton1Click:Connect(function()
         S.autoParry = not S.autoParry ; pSet(S.autoParry) ; saveCfg()
     end)
 
     -- auto dodge toggle
-    local dRow, dSet, dBtn = newRow(top, "Auto Dodge", "Dodge unparryable attacks (yellow)")
-    dRow.Size = UDim2.new(1, 0, 0, 56)
-    dRow.Position = UDim2.fromOffset(0, 116)
+    local dRow, dSet, dBtn = newRow(combatRows, "Auto Dodge", "Dodge unparryable attacks (yellow)")
+    dRow.Size = UDim2.new(1, 0, 0, 50)
+    dRow.Position = UDim2.fromOffset(0, 104)
     dSet(S.autoDodge)
     dBtn.MouseButton1Click:Connect(function()
         S.autoDodge = not S.autoDodge ; dSet(S.autoDodge) ; saveCfg()
     end)
 
+    -- Card: Session
+    local sessCard, sessRows = section(top, 2, "Session", "Stay online between fights", 174)
+
     -- anti-AFK toggle
-    local aRow, aSet, aBtn = newRow(top, "Anti-AFK", "Prevent idle auto-rejoin")
-    aRow.Size = UDim2.new(1, 0, 0, 56)
-    aRow.Position = UDim2.fromOffset(0, 174)
+    local aRow, aSet, aBtn = newRow(sessRows, "Anti-AFK", "Prevent idle auto-rejoin")
+    aRow.Size = UDim2.new(1, 0, 0, 50)
+    aRow.Position = UDim2.fromOffset(0, 0)
     aSet(S.antiAfk)
     aBtn.MouseButton1Click:Connect(function()
         S.antiAfk = not S.antiAfk ; aSet(S.antiAfk) ; saveCfg()
     end)
 
     -- idle moves toggle (wander/jump/swing while waiting for a boss)
-    local iRow, iSet, iBtn = newRow(top, "Idle Moves", "Wander / jump / swing between bosses")
-    iRow.Size = UDim2.new(1, 0, 0, 56)
-    iRow.Position = UDim2.fromOffset(0, 232)
+    local iRow, iSet, iBtn = newRow(sessRows, "Idle Moves", "Wander / jump / swing between bosses")
+    iRow.Size = UDim2.new(1, 0, 0, 50)
+    iRow.Position = UDim2.fromOffset(0, 52)
     iSet(S.idleActs)
     iBtn.MouseButton1Click:Connect(function()
         S.idleActs = not S.idleActs ; iSet(S.idleActs) ; saveCfg()
     end)
 
+    -- Card: Vision
+    local visCard, visRows = section(top, 3, "Vision", "Outline bosses on the map", 174)
+
     -- boss ESP toggle (outline each boss once it is awake)
-    local eRow, eSet, eBtn = newRow(top, "Boss ESP", "Outline bosses on spawn (not while dormant)")
-    eRow.Size = UDim2.new(1, 0, 0, 56)
-    eRow.Position = UDim2.fromOffset(0, 290)
+    local eRow, eSet, eBtn = newRow(visRows, "Boss ESP", "Outline bosses on spawn (not while dormant)")
+    eRow.Size = UDim2.new(1, 0, 0, 50)
+    eRow.Position = UDim2.fromOffset(0, 0)
     eSet(S.espOn)
     eBtn.MouseButton1Click:Connect(function()
         S.espOn = not S.espOn ; eSet(S.espOn) ; saveCfg()
     end)
 
-    -- stick distance stepper
+    -- deep scan toggle: force-stream far bosses so ESP reaches past the stream radius
+    local dsRow, dsSet, dsBtn = newRow(visRows, "Deep Scan (far)", "Force-stream distant bosses so ESP shows past render range")
+    dsRow.Size = UDim2.new(1, 0, 0, 50)
+    dsRow.Position = UDim2.fromOffset(0, 52)
+    dsSet(S.deepScan)
+    dsBtn.MouseButton1Click:Connect(function()
+        S.deepScan = not S.deepScan ; dsSet(S.deepScan) ; saveCfg()
+    end)
+
+    -- stick distance stepper (in the Combat card)
     local stepRow = Instance.new("Frame")
     stepRow.Size = UDim2.new(1, 0, 0, 44)
-    stepRow.Position = UDim2.fromOffset(0, 350)
+    stepRow.Position = UDim2.fromOffset(0, 158)
     stepRow.BackgroundTransparency = 1
-    stepRow.Parent = top
+    stepRow.Parent = combatRows
     local stepLab = Instance.new("TextLabel")
     stepLab.BackgroundTransparency = 1
     stepLab.Size = UDim2.new(1, -150, 1, 0)
@@ -1105,19 +1285,14 @@ local _guiOk, _guiErr = pcall(function()
     minusB.MouseButton1Click:Connect(function() setDist(S.stickDist - 1) end)
     plusB.MouseButton1Click:Connect(function() setDist(S.stickDist + 1) end)
 
-    -- all on / off quick buttons
-    local function mkWideBtn(txt, xscale)
-        return nativeBtn(top, txt, UDim2.new(0.5, -6, 0, 36), UDim2.new(xscale, xscale == 0 and 0 or 6, 0, 402))
-    end
-    local allOnB  = mkWideBtn("Enable all", 0)
-    local allOffB = mkWideBtn("Disable all", 0.5)
+    -- Card: Alerts
+    local alertCard, alertRows = section(top, 4, "Alerts", "Discord ping on Divine+ loot", 206)
 
-    -- divine+ loot webhook section ---------------------------------------
-    -- toggle + a URL box + a test button. Default OFF: this sends data OUT to
-    -- a Discord webhook, so it is strictly opt-in.
-    local wRow, wSet, wBtn = newRow(top, "Divine+ Alert", "Discord ping on Divine+ loot")
-    wRow.Size = UDim2.new(1, 0, 0, 52)
-    wRow.Position = UDim2.fromOffset(0, 446)
+    -- divine+ loot webhook: toggle + URL box + test button. Default OFF: this sends
+    -- data OUT to a Discord webhook, so it is strictly opt-in.
+    local wRow, wSet, wBtn = newRow(alertRows, "Divine+ Alert", "Discord ping on Divine+ loot")
+    wRow.Size = UDim2.new(1, 0, 0, 50)
+    wRow.Position = UDim2.fromOffset(0, 0)
     wSet(S.webhookOn)
     wBtn.MouseButton1Click:Connect(function()
         S.webhookOn = not S.webhookOn ; wSet(S.webhookOn) ; saveCfg()
@@ -1126,11 +1301,11 @@ local _guiOk, _guiErr = pcall(function()
     -- webhook URL input (styled to match the dark panel)
     local urlFrame = Instance.new("Frame")
     urlFrame.Size = UDim2.new(1, 0, 0, 38)
-    urlFrame.Position = UDim2.fromOffset(0, 504)
+    urlFrame.Position = UDim2.fromOffset(0, 54)
     urlFrame.BackgroundColor3 = Color3.fromRGB(22, 24, 30)
     urlFrame.BackgroundTransparency = 0.1
     urlFrame.BorderSizePixel = 0
-    urlFrame.Parent = top
+    urlFrame.Parent = alertRows
     local urlCorner = Instance.new("UICorner") ; urlCorner.CornerRadius = UDim.new(0, 8) ; urlCorner.Parent = urlFrame
     local urlStroke = Instance.new("UIStroke") ; urlStroke.Color = Color3.fromRGB(64, 68, 78)
     urlStroke.Thickness = 1.2 ; urlStroke.Transparency = 0.15 ; urlStroke.Parent = urlFrame
@@ -1154,7 +1329,7 @@ local _guiOk, _guiErr = pcall(function()
     end)
 
     -- test button: fire a sample embed so the user can confirm the URL works
-    local testB = nativeBtn(top, "Test webhook", UDim2.new(1, 0, 0, 34), UDim2.fromOffset(0, 546))
+    local testB = nativeBtn(alertRows, "Test webhook", UDim2.new(1, 0, 0, 34), UDim2.fromOffset(0, 96))
     local testLbl = testB:FindFirstChild("Text", true) or testB:FindFirstChildWhichIsA("TextLabel", true)
     local function flashTest(msg)
         if not testLbl then return end
@@ -1168,17 +1343,28 @@ local _guiOk, _guiErr = pcall(function()
         flashTest(ok and "Sent \xe2\x9c\x93" or (err == "Paste a valid https webhook URL first" and "Set URL first" or "Failed"))
     end)
 
+    -- RIGHT COLUMN: one tall "Bosses" card holding the quick toggles, the pick list,
+    -- the global-stock line and the hop button -- so it reads as one native panel.
+    local RIGHT_H = 636
+    local bossCard, bossRows = section(win, 0, "Bosses", "Stick & outline the ones you pick", RIGHT_H)
+    bossCard.Size = UDim2.fromOffset(COL_R_W, RIGHT_H)
+    bossCard.Position = UDim2.fromOffset(COL_R_X, 58)
+
+    -- enable-all / disable-all, at the top of the card
+    local allOnB  = nativeBtn(bossRows, "Enable all",  UDim2.new(0.5, -4, 0, 32), UDim2.fromOffset(0, 0))
+    local allOffB = nativeBtn(bossRows, "Disable all", UDim2.new(0.5, -4, 0, 32), UDim2.new(0.5, 4, 0, 0))
+
     -- scroll list of per-boss toggles
     local body = Instance.new("ScrollingFrame")
     body.Name = "Body"
-    body.Size = UDim2.new(1, -28, 0, 112)
-    body.Position = UDim2.fromOffset(14, 648)
+    body.Size = UDim2.new(1, 0, 0, 444)
+    body.Position = UDim2.fromOffset(0, 42)
     body.BackgroundTransparency = 1
     body.BorderSizePixel = 0
     body.ScrollBarThickness = 5
     body.CanvasSize = UDim2.new()
     body.AutomaticCanvasSize = Enum.AutomaticSize.Y
-    body.Parent = win
+    body.Parent = bossRows
     local lay = Instance.new("UIListLayout")
     lay.Padding = UDim.new(0, 8)
     lay.SortOrder = Enum.SortOrder.LayoutOrder
@@ -1240,14 +1426,14 @@ local _guiOk, _guiErr = pcall(function()
     capSummary.Name = "CapSummary"
     capSummary.BackgroundTransparency = 1
     capSummary.RichText = true
-    capSummary.Size = UDim2.new(1, -28, 0, 24)
-    capSummary.Position = UDim2.fromOffset(14, 764)
+    capSummary.Size = UDim2.new(1, 0, 0, 24)
+    capSummary.Position = UDim2.fromOffset(0, 494)
     capSummary.TextXAlignment = Enum.TextXAlignment.Center
     capSummary.TextSize = 16
     capSummary.TextColor3 = titleColor or Color3.fromRGB(244, 246, 234)
     if labelFont then capSummary.FontFace = labelFont end
     capSummary.Text = ""
-    capSummary.Parent = win
+    capSummary.Parent = bossRows
     local function updCapSummary()
         if not (capSummary and capSummary.Parent) then return end
         local parts = {}
@@ -1256,19 +1442,27 @@ local _guiOk, _guiErr = pcall(function()
             if cid then
                 local n = RS_cap:GetAttribute(cid .. "Left")
                 local num = (typeof(n) == "number") and n or nil
-                local col = (num == 0) and "#ff7a7a" or "#8fe36b"
-                parts[#parts + 1] = cid .. ': <font color="' .. col .. '">'
-                    .. (num and tostring(num) or "?") .. "</font> left"
+                if num == 0 then
+                    parts[#parts + 1] = cid .. ': <font color="#ff7a7a">SOLD OUT</font>'
+                else
+                    parts[#parts + 1] = cid .. ': <font color="#8fe36b">'
+                        .. (num and tostring(num) or "?") .. "</font> left"
+                end
             end
         end
-        capSummary.Text = (#parts > 0) and table.concat(parts, "    \xe2\x80\xa2    ") or ""
+        -- the "<item>Left" stock is GLOBAL (shared across every server), so 0 = sold out
+        -- everywhere, not a per-server thing the hop can reset. Label it so it isn't misread.
+        capSummary.Text = (#parts > 0)
+            and ('<font color="#c9c2b4">Global stock</font>    ' .. table.concat(parts, "    \xe2\x80\xa2    "))
+            or ""
         capSummary.Visible = #parts > 0
     end
     updCapSummary()
     HUB.cappedHints[#HUB.cappedHints + 1] = { upd = updCapSummary }   -- picked up by the poll loop
 
-    -- server hop button (bottom): jump to a fresh server for new capped-drop stock
-    local hopB = nativeBtn(win, "Hop to fresh server", UDim2.new(1, -28, 0, 40), UDim2.fromOffset(14, 796))
+    -- server hop button (bottom): switch to a fresh/emptier instance via the game's
+    -- own join (lands in-map, not Select-Character). Does NOT reset stock (it's global).
+    local hopB = nativeBtn(bossRows, "Hop to fresh server", UDim2.new(1, 0, 0, 40), UDim2.fromOffset(0, 526))
     local hopLbl = hopB:FindFirstChild("Text", true) or hopB:FindFirstChildWhichIsA("TextLabel", true)
     hopB.MouseButton1Click:Connect(function()
         if hopLbl then hopLbl.Text = "Finding a server..." end
