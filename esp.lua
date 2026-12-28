@@ -5,8 +5,10 @@
 -- to flag. It also auto-parries parryable boss telegraphs and dodges the
 -- unparryable ones, both through the game's OWN player actions (Skills.Cast and
 -- the Dodge request -- never a raw/exotic remote). It can ping a Discord webhook
--- on Divine+ loot (wrapping the game's own ChatController.Notify, a plain table
--- swap -- not a metatable/remote hook), and between boss waves it wanders, hops
+-- on Divine+ loot -- carrying the item's realtime market value (the lowest live
+-- Crowns/Marks listing, read from the Winter Merchant market) -- by wrapping the
+-- game's own ChatController.Notify (a plain table swap, not a metatable/remote
+-- hook). Between boss waves it wanders, hops
 -- and throws whiff swings at random so the character does not read as an AFK
 -- farmer. It can paint a see-through ESP outline + name/level/distance tag over
 -- every boss once it is AWAKE -- a boss that spawns dormant (attribute Asleep,
@@ -536,6 +538,53 @@ local function setupDropAlert()
     local nameById = {}
     for _, b in ipairs(ROSTER) do nameById[b.id] = b.name end
 
+    -- realtime market value. The Winter Merchant market is one NetRay request
+    -- "Market"; Action="Listings" with an ItemId returns EVERY current listing
+    -- for that item in a single reply (measured: 52 rows unpaged) plus Sold-today.
+    -- We take the lowest Crowns and lowest Marks -- the "From X" the market shows.
+    -- Same request the market tab fires, so nothing exotic reaches the server.
+    local NetRay = require(RS.Modules.Packages.NetRay)
+    local marketReq
+    pcall(function() marketReq = NetRay:RegisterRequestEvent("Market", { timeout = 20 }) end)
+    local function commas(n)
+        local s = tostring(math.floor(tonumber(n) or 0))
+        local out = s:reverse():gsub("(%d%d%d)", "%1,"):reverse()
+        return (out:gsub("^,", ""))
+    end
+    -- cb(info) where info = {crowns,marks,sold,listed} when listings exist, or
+    -- false when the item has none, or nil when the lookup could not run. Cached
+    -- ~45s per item so a burst of the same drop never re-hits the remote.
+    local marketCache = {}
+    local function marketLookup(itemId, cb)
+        if not (marketReq and itemId) then return cb(nil) end
+        local c = marketCache[itemId]
+        if c and os.clock() - c.at < 45 then return cb(c.info) end
+        local done = false
+        local function finish(info)
+            if done then return end
+            done = true
+            marketCache[itemId] = { at = os.clock(), info = info }
+            cb(info)
+        end
+        local ok, pr = pcall(function()
+            return marketReq:Request({ Action = "Listings", ItemId = itemId })
+        end)
+        if not ok or not pr then return finish(nil) end
+        pr:andThen(function(r)
+            if type(r) ~= "table" or type(r.Listings) ~= "table" then return finish(nil) end
+            if #r.Listings == 0 then return finish(false) end     -- item exists but nothing for sale
+            local minC, minM
+            for _, it in ipairs(r.Listings) do
+                if it.Price then
+                    if it.Currency == "Crowns" then minC = math.min(minC or math.huge, it.Price)
+                    elseif it.Currency == "Marks" then minM = math.min(minM or math.huge, it.Price) end
+                end
+            end
+            finish({ crowns = minC, marks = minM, sold = r.Sold, listed = #r.Listings })
+        end):catch(function() finish(nil) end)
+        task.delay(8, function() finish(nil) end)                 -- never let the alert hang on the remote
+    end
+
     -- display name + raw item data (mirrors ChatController.getItemData: a
     -- category folder holds per-rarity submodules keyed by ItemId).
     local function itemData(cat, id)
@@ -574,7 +623,9 @@ local function setupDropAlert()
     end
 
     -- fire-and-forget POST; never blocks the game loop, every failure swallowed.
-    local function post(url, itemName, rarityName, amount, info, d, source)
+    -- market: table {crowns,marks,sold,listed} = listed; false = no listings;
+    -- nil = market lookup off/unavailable (field omitted).
+    local function post(url, itemName, rarityName, amount, info, d, source, market)
         local req = request or http_request
         if not req then return false, "no http function" end
         if type(url) ~= "string" or not url:match("^https://") then return false, "bad url" end
@@ -591,8 +642,25 @@ local function setupDropAlert()
             footer = { text = "Xuan \xe2\x80\xa2 Boss Stick" },
             timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
         }
+        -- realtime market value (lowest live listing), when looked up
+        if type(market) == "table" and (market.crowns or market.marks) then
+            local parts = {}
+            if market.crowns then parts[#parts + 1] = commas(market.crowns) .. " Crowns" end
+            if market.marks  then parts[#parts + 1] = commas(market.marks)  .. " Marks"  end
+            local extra = ""
+            if market.listed then
+                extra = "\n_" .. market.listed .. " listed"
+                    .. (market.sold and (" \xe2\x80\xa2 " .. commas(market.sold) .. " sold today") or "") .. "_"
+            end
+            embed.fields[#embed.fields + 1] =
+                { name = "Market value (from)", value = table.concat(parts, "  /  ") .. extra, inline = false }
+        elseif market == false then
+            embed.fields[#embed.fields + 1] =
+                { name = "Market value", value = "No active listings", inline = false }
+        end
         local turl = thumbUrl(d)
         if turl then embed.thumbnail = { url = turl } end
+        HUB.lastEmbed = embed    -- keep the last payload for inspection/debug
         local body = HttpService:JSONEncode({ username = "Xuan Drop Alert", embeds = { embed } })
         task.spawn(function()
             pcall(function()
@@ -615,7 +683,13 @@ local function setupDropAlert()
         if HUB.lastDrop[data.ItemId] and now - HUB.lastDrop[data.ItemId] < 6 then return end
         HUB.lastDrop[data.ItemId] = now
         local d = itemData(data.Category, data.ItemId)
-        post(S.webhookUrl, (d and d.DisplayName) or data.ItemId, rn, data.Amount or 1, info, d, curTarget)
+        local name, amount, src = (d and d.DisplayName) or data.ItemId, data.Amount or 1, curTarget
+        -- market value is part of the alert now: look the price up first, then post
+        -- with it (adds a beat of latency, fine for a loot ping). marketLookup always
+        -- calls back -- table when listed, false when none, nil if it couldn't run.
+        marketLookup(data.ItemId, function(mi)
+            post(S.webhookUrl, name, rn, amount, info, d, src, mi)
+        end)
     end
 
     -- the panel "Test" button calls this to prove the webhook URL works.
