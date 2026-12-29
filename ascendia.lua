@@ -35,6 +35,12 @@ if HUB.vfxConn then pcall(function() HUB.vfxConn:Disconnect() end) end
 if HUB.wkConn then pcall(function() HUB.wkConn:Disconnect() end) end
 if HUB.reviveConn then pcall(function() HUB.reviveConn:Disconnect() end) end
 if HUB.sprintConn then pcall(function() HUB.sprintConn:Disconnect() end) end
+-- Misc engines: drop the old DescendantAdded (FPS boost) + clock loop/overlay so
+-- a re-execute never stacks a second effect-stripper or a second black screen.
+if HUB.boostAddConn then pcall(function() HUB.boostAddConn:Disconnect() end) end
+if HUB.blackConn then pcall(function() HUB.blackConn:Disconnect() end) end
+if HUB.blackKeyConn then pcall(function() HUB.blackKeyConn:Disconnect() end) end
+if HUB.blackGui then pcall(function() HUB.blackGui:Destroy() end) ; HUB.blackGui = nil end
 -- a previous run may have left the sprint key held down (hold-mode); let it up
 if HUB.sprintHeld then
     pcall(function()
@@ -152,6 +158,8 @@ local S = {
     deepScan = false,        -- force-stream far bosses so ESP reaches past the stream radius; default OFF (perf cost, opt-in)
     autoRespawn = false,     -- pick the free Respawn the instant you die; default OFF (opt-in)
     autoSprint = false,      -- keep sprint running while moving; default OFF (opt-in)
+    boostFps = false,        -- Misc: strip effects + drop render quality for FPS; default OFF (changes look, opt-in)
+    blackScreen = false,     -- Misc: BDM-style black overlay with a live clock + stats; default OFF (opt-in)
 }
 local function bossOn(id)
     local v = S.enabled[id]
@@ -180,6 +188,8 @@ local function loadCfg()
                 if data.deepScan ~= nil then S.deepScan = data.deepScan and true or false end
                 if data.autoRespawn ~= nil then S.autoRespawn = data.autoRespawn and true or false end
                 if data.autoSprint ~= nil then S.autoSprint = data.autoSprint and true or false end
+                if data.boostFps ~= nil then S.boostFps = data.boostFps and true or false end
+                if data.blackScreen ~= nil then S.blackScreen = data.blackScreen and true or false end
                 if type(data.enabled) == "table" then S.enabled = data.enabled end
             end
         end
@@ -285,17 +295,18 @@ end)
 
 -- ---------------------------------------------------------------- anti-AFK
 -- Ascendia auto-rejoins once the idle timer fires (Idled -> AutoFarm rejoin),
--- which also feeds the 20-min engine disconnect. VirtualUser input resets that
--- timer; here it is NOT flagged (unlike SAE). We reset proactively every ~2 min
--- so the timer never nears the threshold, plus a reactive Idled fallback. A
--- right-click at the corner is the standard harmless nudge (not the M1 attack).
+-- which also feeds the 20-min engine disconnect. We reset that timer with a
+-- harmless KEY tap (F13 -- nothing in the game binds it) instead of a mouse
+-- click: a synthetic click could land on the Black Screen overlay and wake it,
+-- so anti-AFK must never click. Proactive every ~2 min so the timer never nears
+-- the threshold, plus a reactive Idled fallback.
 local VirtualUser = game:GetService("VirtualUser")
 local function afkNudge()
     pcall(function()
-        VirtualUser:CaptureController()
-        VirtualUser:Button2Down(Vector2.new(0, 0), workspace.CurrentCamera.CFrame)
-        task.wait(0.05)
-        VirtualUser:Button2Up(Vector2.new(0, 0), workspace.CurrentCamera.CFrame)
+        local vim = game:GetService("VirtualInputManager")
+        vim:SendKeyEvent(true, Enum.KeyCode.F13, false, game)
+        task.wait(0.03)
+        vim:SendKeyEvent(false, Enum.KeyCode.F13, false, game)
     end)
 end
 HUB.idledConn = LP.Idled:Connect(function()
@@ -812,6 +823,309 @@ local function setupSprint()
 end
 pcall(setupSprint)
 
+-- ------------------------------------------------ Misc: FPS boost
+-- Drop the render-quality setting to its floor and strip the expensive visuals
+-- (particles/trails/beams/smoke/fire, post FX, shadows, water detail) so a long
+-- boss grind stays smooth. Fully reversible: every value changed is remembered
+-- and restored on OFF, and effects that stream in while ON are caught by a
+-- DescendantAdded listener. Default OFF -- it changes how the game LOOKS, so the
+-- user opts in. Nothing is destroyed; only effect .Enabled / quality is toggled.
+local function setupBoost()
+    local Lighting = game:GetService("Lighting")
+    local saved = { lx = {} }    -- lx[effect] = its previous .Enabled
+    local function stripEffect(d)
+        pcall(function()
+            if d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Beam")
+                or d:IsA("Smoke") or d:IsA("Fire") or d:IsA("Sparkles") then
+                d.Enabled = false
+            end
+        end)
+    end
+    local function applyOn()
+        -- the "drop all graphics from the game settings" part: render-quality floor.
+        pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Level01 end)
+        pcall(function()
+            if saved.shadows == nil then saved.shadows = Lighting.GlobalShadows end
+            if saved.fogEnd == nil then saved.fogEnd = Lighting.FogEnd end
+            Lighting.GlobalShadows = false
+            Lighting.FogEnd = 1e9
+            for _, e in ipairs(Lighting:GetDescendants()) do
+                if e:IsA("PostEffect") or e:IsA("Atmosphere") or e:IsA("Clouds") then
+                    if saved.lx[e] == nil then saved.lx[e] = e.Enabled end
+                    e.Enabled = false
+                end
+            end
+        end)
+        pcall(function()
+            local t = workspace.Terrain
+            if not saved.water then
+                saved.water = { t.WaterWaveSize, t.WaterWaveSpeed, t.WaterReflectance, t.WaterTransparency }
+            end
+            t.WaterWaveSize = 0 ; t.WaterWaveSpeed = 0 ; t.WaterReflectance = 0 ; t.WaterTransparency = 0.9
+        end)
+        pcall(function()
+            for _, d in ipairs(workspace:GetDescendants()) do stripEffect(d) end
+        end)
+        if HUB.boostAddConn then pcall(function() HUB.boostAddConn:Disconnect() end) end
+        HUB.boostAddConn = workspace.DescendantAdded:Connect(function(d)
+            if _G.XuanBossStick and _G.XuanBossStick.gen == GEN and S.boostFps then stripEffect(d) end
+        end)
+    end
+    local function applyOff()
+        pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Automatic end)
+        pcall(function()
+            if saved.shadows ~= nil then Lighting.GlobalShadows = saved.shadows ; saved.shadows = nil end
+            if saved.fogEnd ~= nil then Lighting.FogEnd = saved.fogEnd ; saved.fogEnd = nil end
+            for e, prev in pairs(saved.lx) do
+                if typeof(e) == "Instance" and e.Parent then pcall(function() e.Enabled = prev end) end
+            end
+            saved.lx = {}
+        end)
+        pcall(function()
+            if saved.water then
+                local t = workspace.Terrain
+                t.WaterWaveSize, t.WaterWaveSpeed, t.WaterReflectance, t.WaterTransparency =
+                    saved.water[1], saved.water[2], saved.water[3], saved.water[4]
+                saved.water = nil
+            end
+        end)
+        if HUB.boostAddConn then pcall(function() HUB.boostAddConn:Disconnect() end) ; HUB.boostAddConn = nil end
+        -- emitters already disabled stay off until they respawn; blindly re-enabling
+        -- every emitter would wrongly switch on ones the game had purposely kept off.
+    end
+    HUB.setBoost = function(on) if on then applyOn() else applyOff() end end
+    if S.boostFps then HUB.setBoost(true) end    -- re-assert a saved ON after a reload
+end
+pcall(setupBoost)
+
+-- ------------------------------------------------ Misc: black-screen sleep mode
+-- A Black-Desert-Mobile-style "sleep" overlay: a full black screen with a big
+-- LOCAL-timezone clock and a few live stats, so the account can grind unattended
+-- with the screen dark (and nosy over-the-shoulder stats hidden behind a tap).
+-- The bot keeps running underneath -- this only covers the view; movement is
+-- VirtualInput/Humanoid, unaffected by a GUI on top. Default OFF, opt-in.
+local function setupBlack()
+    local function host()
+        local h
+        pcall(function() h = gethui and gethui() end)
+        if typeof(h) ~= "Instance" then pcall(function() h = game:GetService("CoreGui") end) end
+        return (typeof(h) == "Instance") and h or PG
+    end
+    -- read the game's OWN live currency wallet (kept in sync by the menu even when
+    -- hidden). Order in the wallet is value-then-name, so the last number seen
+    -- before a name label is that currency's amount.
+    local function readWallet()
+        local out, lastNum = {}, nil
+        pcall(function()
+            local w = PG.Menu.Holder.Stage.Window.Pages.Inventory.Equipment:FindFirstChild("Wallet")
+            if not w then return end
+            for _, l in ipairs(w:GetDescendants()) do
+                if l:IsA("TextLabel") then
+                    local t = l.Text
+                    if t == "Marks" or t == "Crowns" or t == "Candys" then
+                        out[t] = lastNum or "?"
+                    elseif t:match("^[%d,]+$") then
+                        lastNum = t
+                    end
+                end
+            end
+        end)
+        return out
+    end
+    local function readLevel()
+        local v = "?"
+        pcall(function()
+            local hud = PG:FindFirstChild("HUD")
+            local l = hud and hud:FindFirstChild("LevelText", true)
+            if l and l:IsA("TextLabel") then v = (l.Text:gsub("^Level%s*", "")) end
+        end)
+        return v
+    end
+    -- best-effort inventory rarity tally: count the cells the game has rendered in
+    -- the Inventory > Items grid, grouped by a "Rarity" attribute if present.
+    -- Returns nil when nothing readable is found (so the UI hides the line rather
+    -- than show a fake zero).
+    local function rarityTally()
+        local counts, any = {}, false
+        pcall(function()
+            local items = PG.Menu.Holder.Stage.Window.Pages.Inventory:FindFirstChild("Items")
+            if not items then return end
+            for _, d in ipairs(items:GetDescendants()) do
+                local r = d:GetAttribute("Rarity")
+                if type(r) == "string" and r ~= "" then
+                    counts[r] = (counts[r] or 0) + 1 ; any = true
+                end
+            end
+        end)
+        return any and counts or nil
+    end
+
+    local statLabels = {}        -- key -> value TextLabel
+    local function mkRow(parent, order, key, name)
+        local row = Instance.new("Frame")
+        row.BackgroundTransparency = 1 ; row.Size = UDim2.new(1, 0, 0, 30)
+        row.LayoutOrder = order ; row.Parent = parent
+        local k = Instance.new("TextLabel")
+        k.BackgroundTransparency = 1 ; k.Size = UDim2.new(0.5, -8, 1, 0)
+        k.Position = UDim2.fromOffset(0, 0) ; k.TextXAlignment = Enum.TextXAlignment.Left
+        k.Font = Enum.Font.GothamMedium ; k.TextSize = 16
+        k.TextColor3 = Color3.fromRGB(150, 156, 168) ; k.Text = name ; k.Parent = row
+        local v = Instance.new("TextLabel")
+        v.BackgroundTransparency = 1 ; v.Size = UDim2.new(0.5, -8, 1, 0)
+        v.Position = UDim2.new(0.5, 8, 0, 0) ; v.TextXAlignment = Enum.TextXAlignment.Right
+        v.Font = Enum.Font.GothamBold ; v.TextSize = 17
+        v.TextColor3 = Color3.fromRGB(240, 196, 92) ; v.Text = "--" ; v.Parent = row
+        statLabels[key] = v
+    end
+
+    local clockL, dateL
+    local function build()
+        if HUB.blackGui and HUB.blackGui.Parent then return HUB.blackGui end
+        local g = Instance.new("ScreenGui")
+        g.Name = "XuanSleep" ; g.ResetOnSpawn = false ; g.IgnoreGuiInset = true
+        g.DisplayOrder = 2000000 ; g.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+        g.Parent = host()
+        -- plain Frame with Active=false: it COVERS the view but does NOT capture
+        -- input, so the bot's own clicks (M1 attacks, parry) pass straight through
+        -- to the game and keep farming -- and no synthetic click can wake the
+        -- overlay by accident. Waking is a deliberate button/key only.
+        local bg = Instance.new("Frame")
+        bg.Name = "BG" ; bg.Active = false
+        bg.Size = UDim2.fromScale(1, 1) ; bg.BorderSizePixel = 0
+        bg.BackgroundColor3 = Color3.fromRGB(5, 6, 8) ; bg.Parent = g
+
+        -- center stack: clock + date + subtitle
+        local clockFrame = Instance.new("Frame")
+        clockFrame.BackgroundTransparency = 1
+        clockFrame.AnchorPoint = Vector2.new(0.5, 0)
+        clockFrame.Position = UDim2.fromScale(0.5, 0.13)
+        clockFrame.Size = UDim2.fromScale(0.7, 0.2)
+        clockFrame.Parent = bg
+        clockL = Instance.new("TextLabel")
+        clockL.BackgroundTransparency = 1 ; clockL.Size = UDim2.fromScale(1, 1)
+        clockL.Font = Enum.Font.GothamBlack ; clockL.TextScaled = true
+        clockL.TextColor3 = Color3.fromRGB(244, 246, 234) ; clockL.Text = "--:--"
+        clockL.Parent = clockFrame
+        dateL = Instance.new("TextLabel")
+        dateL.BackgroundTransparency = 1
+        dateL.AnchorPoint = Vector2.new(0.5, 0)
+        dateL.Position = UDim2.fromScale(0.5, 0.34)
+        dateL.Size = UDim2.fromScale(0.7, 0.04)
+        dateL.Font = Enum.Font.GothamMedium ; dateL.TextScaled = true
+        dateL.TextColor3 = Color3.fromRGB(150, 156, 168) ; dateL.Text = ""
+        dateL.Parent = bg
+        local subL = Instance.new("TextLabel")
+        subL.BackgroundTransparency = 1
+        subL.AnchorPoint = Vector2.new(0.5, 0)
+        subL.Position = UDim2.fromScale(0.5, 0.40)
+        subL.Size = UDim2.fromScale(0.7, 0.03)
+        subL.Font = Enum.Font.GothamBold ; subL.TextSize = 16
+        subL.TextColor3 = Color3.fromRGB(240, 196, 92)
+        subL.Text = "\xE2\x9C\xA6  Sleep Mode  \xE2\x80\xA2  Xuan is still grinding"
+        subL.Parent = bg
+
+        -- stat panel (centered column under the clock)
+        local panel = Instance.new("Frame")
+        panel.Name = "Stats" ; panel.BackgroundTransparency = 1
+        panel.AnchorPoint = Vector2.new(0.5, 0)
+        panel.Position = UDim2.fromScale(0.5, 0.48)
+        panel.Size = UDim2.fromOffset(320, 300)
+        panel.Parent = bg
+        local pl = Instance.new("UIListLayout")
+        pl.Padding = UDim.new(0, 4) ; pl.SortOrder = Enum.SortOrder.LayoutOrder
+        pl.HorizontalAlignment = Enum.HorizontalAlignment.Center ; pl.Parent = panel
+        mkRow(panel, 1, "Level", "Level")
+        mkRow(panel, 2, "Marks", "Marks")
+        mkRow(panel, 3, "Crowns", "Crowns")
+        mkRow(panel, 4, "Candys", "Candys")
+        mkRow(panel, 5, "Race", "Race")
+        mkRow(panel, 6, "Blessing", "Blessing")
+        mkRow(panel, 7, "Guild", "Guild")
+        -- rarity line is created lazily on first successful tally (see update)
+        HUB.blackRarityParent = panel
+
+        local function doWake()
+            S.blackScreen = false ; saveCfg()
+            if HUB.setBlack then HUB.setBlack(false) end
+            if HUB.blackSync then pcall(HUB.blackSync, false) end   -- flip the Misc toggle
+        end
+        -- a DEDICATED wake button (only this captures clicks, so the bot's own
+        -- attack/anti-AFK inputs never dismiss the overlay). It's wide and low so
+        -- it's easy to hit on a phone, but nothing else on the screen wakes it.
+        local wake = Instance.new("TextButton")
+        wake.Name = "Wake" ; wake.AutoButtonColor = false
+        wake.AnchorPoint = Vector2.new(0.5, 1)
+        wake.Position = UDim2.fromScale(0.5, 0.93)
+        wake.Size = UDim2.fromOffset(240, 46)
+        wake.BackgroundColor3 = Color3.fromRGB(18, 20, 26)
+        wake.BackgroundTransparency = 0.25 ; wake.BorderSizePixel = 0
+        wake.Font = Enum.Font.GothamBold ; wake.TextSize = 16
+        wake.TextColor3 = Color3.fromRGB(230, 234, 242)
+        wake.Text = "\xE2\x98\xBD  Tap to wake"
+        wake.Parent = bg
+        Instance.new("UICorner", wake).CornerRadius = UDim.new(0, 10)
+        local wStroke = Instance.new("UIStroke")
+        wStroke.Color = Color3.fromRGB(90, 96, 110) ; wStroke.Thickness = 1.2
+        wStroke.Transparency = 0.2 ; wStroke.Parent = wake
+        wake.MouseButton1Click:Connect(doWake)
+        -- also wake on Backspace (a key the game doesn't use for actions)
+        if HUB.blackKeyConn then pcall(function() HUB.blackKeyConn:Disconnect() end) end
+        HUB.blackKeyConn = game:GetService("UserInputService").InputBegan:Connect(function(io, gpe)
+            if gpe then return end
+            if io.KeyCode == Enum.KeyCode.Backspace and HUB.blackGui and HUB.blackGui.Enabled then doWake() end
+        end)
+
+        HUB.blackGui = g
+        return g
+    end
+
+    local function update()
+        if not HUB.blackGui then return end
+        pcall(function()
+            local now = os.date("*t")               -- LOCAL time (no "!" = local tz)
+            clockL.Text = string.format("%02d:%02d", now.hour, now.min)
+            dateL.Text = os.date("%A, %d %B %Y")     -- e.g. "Monday, 29 December 2025"
+        end)
+        pcall(function()
+            local w = readWallet()
+            if statLabels.Level then statLabels.Level.Text = readLevel() end
+            if statLabels.Marks then statLabels.Marks.Text = w.Marks or "--" end
+            if statLabels.Crowns then statLabels.Crowns.Text = w.Crowns or "--" end
+            if statLabels.Candys then statLabels.Candys.Text = w.Candys or "--" end
+            if statLabels.Race then statLabels.Race.Text = tostring(LP:GetAttribute("Race") or "--") end
+            if statLabels.Blessing then statLabels.Blessing.Text = tostring(LP:GetAttribute("Blessing") or "--") end
+            if statLabels.Guild then statLabels.Guild.Text = tostring(LP:GetAttribute("GuildName") or "--") end
+        end)
+        pcall(function()
+            local t = rarityTally()
+            if t and HUB.blackRarityParent and not statLabels.__rarity then
+                local parts = {}
+                for r, n in pairs(t) do parts[#parts + 1] = r .. " " .. n end
+                mkRow(HUB.blackRarityParent, 8, "__rarity", "Items")
+                statLabels.__rarity.Text = table.concat(parts, "  ")
+            end
+        end)
+    end
+
+    HUB.setBlack = function(on)
+        if on then
+            local g = build() ; g.Enabled = true
+            update()
+            local tok = {} ; HUB.blackTok = tok
+            task.spawn(function()
+                while _G.XuanBossStick and _G.XuanBossStick.gen == GEN and HUB.blackTok == tok and S.blackScreen do
+                    update() ; task.wait(1)
+                end
+            end)
+        else
+            HUB.blackTok = {}      -- invalidate the running loop
+            if HUB.blackGui then HUB.blackGui.Enabled = false end
+        end
+    end
+    if S.blackScreen then HUB.setBlack(true) end   -- re-assert a saved ON after a reload
+end
+pcall(setupBlack)
+
 -- ------------------------------------------------ Divine+ loot webhook
 -- When the LOCAL player picks up a Divine-tier-or-higher item, POST a Discord
 -- embed. We wrap ChatController.Notify -- the game's own notice dispatcher that
@@ -1144,6 +1458,10 @@ local _guiOk, _guiErr = pcall(function()
     navRef = navRef and navRef:FindFirstChild("Content")
     navRef = navRef and navRef:FindFirstChild("Nav")
     local btnTpl = navRef and navRef:FindFirstChild("BackToMenu")   -- styled action button
+    -- one native Settings sidebar entry (TextButton: Fill/Edge chrome + title +
+    -- subtitle). Cloned per hub category so the left rail reads as the game's own.
+    local entryTpl = navRef and navRef:FindFirstChild("Entries")
+    entryTpl = entryTpl and entryTpl:FindFirstChild("Controls")
     local stageRef = win0.Parent and win0.Parent:FindFirstChild("Header")
     local closeTpl = stageRef and stageRef:FindFirstChild("Close")  -- styled close (X icon)
     local menuBtnTpl                                                -- game's own HUD "Menu" button, reused as our minimized tab
@@ -1160,13 +1478,17 @@ local _guiOk, _guiErr = pcall(function()
 
     local ON_C  = Color3.fromRGB(110, 205, 95)
     local OFF_C = Color3.fromRGB(150, 156, 168)
-    -- the cloned native switch paints its track with a UIGradient, and the Toggle's
-    -- own BackgroundColor3 is fully transparent -- so recoloring that did nothing and
-    -- ON/OFF looked identically gold. Repaint the gradient instead: gold when ON,
-    -- near-black when OFF, the exact colors the game's own switches use (measured off
-    -- "Hide other players' auras": OFF track = RGB 10,12,12).
-    local TRACK_ON  = ColorSequence.new(Color3.fromRGB(255, 228, 146), Color3.fromRGB(196, 142, 50))
-    local TRACK_OFF = ColorSequence.new(Color3.fromRGB(10, 12, 12))
+    -- -------- native-gold theme (matches the game's own Settings chrome) --------
+    -- The cloned 9-slice Fill/Edge already carry the game's warm gold gradient, so
+    -- we DON'T retint them -- they stay exactly as the game draws them (tintGrad is
+    -- a no-op kept so the call sites read as intentional). Only the toggle track and
+    -- the selected-entry accents are set, to the game's own gold.
+    local ACCENT     = Color3.fromRGB(240, 196, 92)    -- game gold: selected accent bar + subtitle
+    -- native switch colors, measured off the game's toggles ("Hide others' auras"):
+    -- gold gradient when ON, near-black when OFF.
+    local TRACK_ON   = ColorSequence.new(Color3.fromRGB(255, 228, 146), Color3.fromRGB(196, 142, 50))
+    local TRACK_OFF  = ColorSequence.new(Color3.fromRGB(10, 12, 12))
+    local function tintGrad() end     -- no-op: keep the native chrome gradient as-is
 
     -- clone the game's action button; fall back to a plain box only if missing
     local function nativeBtn(parent, text, size, pos, anchor)
@@ -1215,10 +1537,16 @@ local _guiOk, _guiErr = pcall(function()
     gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
     gui.Parent = host
 
-    -- two columns: controls on the left, the boss picker (tall) on the right.
-    local WIN_W, WIN_H = 770, 712
-    local COL_L_W = 372              -- left column (controls) width
-    local COL_R_X, COL_R_W = 400, 356 -- right column (boss list) x + width
+    -- hub layout: a left sidebar of category buttons (cloned Settings entries) +
+    -- a right content panel that shows one category at a time -- i.e. the game's
+    -- own Settings menu shape, just bigger.
+    local WIN_W, WIN_H = 940, 666
+    local HDR_H = 64                 -- header band height (title + close)
+    local NAV_X, NAV_W = 16, 286     -- left sidebar x + width
+    local CONT_X = NAV_X + NAV_W + 22               -- content panel x (wide gap from the rail)
+    local CONT_W = WIN_W - CONT_X - 16              -- content panel width
+    local PANE_Y = HDR_H                            -- top of sidebar + content
+    local PANE_H = WIN_H - PANE_Y - 16              -- their shared height
     local win = Instance.new("Frame")
     win.Name = "Win"
     win.Size = UDim2.fromOffset(WIN_W, WIN_H)
@@ -1246,6 +1574,8 @@ local _guiOk, _guiErr = pcall(function()
                 if s:IsA("LuaSourceContainer") then s:Destroy() end
             end
         end
+        tintGrad(f, PANEL_W_TOP, PANEL_W_BOT)   -- cool graphite backdrop
+        tintGrad(e, BORDER_TOP, BORDER_BOT)      -- cool hairline border
     end
 
     -- window is intentionally NOT draggable: it stays pinned so it can't get
@@ -1264,7 +1594,7 @@ local _guiOk, _guiErr = pcall(function()
     title.Size = UDim2.new(1, -44, 1, 0)
     title.Position = UDim2.fromOffset(4, 0)
     title.TextXAlignment = Enum.TextXAlignment.Left
-    title.Text = "Xuan • Boss Stick"
+    title.Text = "Xuan • Ascendia Hub"
     title.TextColor3 = titleColor or Color3.fromRGB(244, 246, 234)
     title.TextSize = 24
     if labelFont then title.FontFace = labelFont end
@@ -1281,6 +1611,13 @@ local _guiOk, _guiErr = pcall(function()
         r.Name = "Row_" .. name
         r.Visible = true
         r.Parent = parent
+        -- give each row an increasing LayoutOrder in creation order: the cloned
+        -- native row carries a nonzero LayoutOrder from its template, so under a
+        -- UIListLayout a plain order-0 frame (the stepper) would otherwise sort
+        -- ahead of the toggles. Callers that need a specific slot override after.
+        local ord = (parent:GetAttribute("_rowOrd") or 0) + 1
+        parent:SetAttribute("_rowOrd", ord)
+        r.LayoutOrder = ord
         local titleL, hintL
         for _, c in ipairs(r:GetChildren()) do
             if c:IsA("TextLabel") then
@@ -1320,8 +1657,12 @@ local _guiOk, _guiErr = pcall(function()
     -- bold Title, a gray subtitle, a hairline rule, and a Rows box to hold controls.
     -- Fixed height (caller passes it) so layout is deterministic -- cloned native
     -- rows have their own quirks and AutomaticSize fights them.
-    local SEC_PADX = 16
-    local function section(parent, order, titleTxt, subTxt, cardH)
+    local SEC_PADX = 26          -- generous side padding so rows don't hug the edge
+    -- listPad (optional): when set, the Rows box gets a UIListLayout with that gap
+    -- so controls space themselves evenly (fixes the cramped manual stacking). The
+    -- Bosses page passes nil and keeps manual positioning (side-by-side buttons +
+    -- a bottom-pinned hop don't suit a vertical list).
+    local function section(parent, order, titleTxt, subTxt, cardH, listPad)
         local card = Instance.new("Frame")
         card.Name = "Sec_" .. (titleTxt:gsub("%s", ""))
         card.BackgroundTransparency = 1
@@ -1335,55 +1676,142 @@ local _guiOk, _guiErr = pcall(function()
             img.AnchorPoint = Vector2.zero ; img.Position = UDim2.fromScale(0, 0)
             img.Size = UDim2.fromScale(1, 1) ; img.Parent = card
         end
+        tintGrad(f, CARD_TOP, CARD_BOT)     -- cards sit slightly lifted off the backdrop
+        tintGrad(e, BORDER_TOP, BORDER_BOT)
         local tl = Instance.new("TextLabel")
         tl.BackgroundTransparency = 1
-        tl.Position = UDim2.fromOffset(SEC_PADX, 9) ; tl.Size = UDim2.new(1, -SEC_PADX * 2, 0, 24)
+        tl.Position = UDim2.fromOffset(SEC_PADX, 20) ; tl.Size = UDim2.new(1, -SEC_PADX * 2, 0, 28)
         tl.TextXAlignment = Enum.TextXAlignment.Left ; tl.Text = titleTxt
-        tl.TextColor3 = titleColor or Color3.fromRGB(244, 246, 234) ; tl.TextSize = 19
+        tl.TextColor3 = titleColor or Color3.fromRGB(244, 246, 234) ; tl.TextSize = 22
         if labelFont then tl.FontFace = labelFont end
         tl.Parent = card
         local dl = Instance.new("TextLabel")
         dl.BackgroundTransparency = 1
-        dl.Position = UDim2.fromOffset(SEC_PADX, 33) ; dl.Size = UDim2.new(1, -SEC_PADX * 2, 0, 16)
+        dl.Position = UDim2.fromOffset(SEC_PADX, 50) ; dl.Size = UDim2.new(1, -SEC_PADX * 2, 0, 18)
         dl.TextXAlignment = Enum.TextXAlignment.Left ; dl.Text = subTxt or ""
-        dl.TextColor3 = hintColor ; dl.TextSize = 14
+        dl.TextColor3 = hintColor ; dl.TextSize = 15
         if labelFont then dl.FontFace = labelFont end
         dl.Parent = card
         local rule = Instance.new("Frame")
         rule.Name = "Rule" ; rule.BorderSizePixel = 0
         rule.BackgroundColor3 = hintColor ; rule.BackgroundTransparency = 0.72
-        rule.Position = UDim2.fromOffset(SEC_PADX, 54) ; rule.Size = UDim2.new(1, -SEC_PADX * 2, 0, 1)
+        rule.Position = UDim2.fromOffset(SEC_PADX, 78) ; rule.Size = UDim2.new(1, -SEC_PADX * 2, 0, 1)
         rule.Parent = card
         local rows = Instance.new("Frame")
         rows.Name = "Rows" ; rows.BackgroundTransparency = 1
-        rows.Position = UDim2.fromOffset(SEC_PADX, 62) ; rows.Size = UDim2.new(1, -SEC_PADX * 2, 1, -70)
+        rows.Position = UDim2.fromOffset(SEC_PADX, 94) ; rows.Size = UDim2.new(1, -SEC_PADX * 2, 1, -108)
         rows.Parent = card
+        if listPad then
+            local ll = Instance.new("UIListLayout")
+            ll.Padding = UDim.new(0, listPad) ; ll.SortOrder = Enum.SortOrder.LayoutOrder
+            ll.HorizontalAlignment = Enum.HorizontalAlignment.Center ; ll.Parent = rows
+        end
         return card, rows
     end
 
-    -- LEFT COLUMN: a scroll of section cards (controls grouped like the game's Settings)
-    local top = Instance.new("ScrollingFrame")
-    top.Name = "Top"
-    top.Size = UDim2.fromOffset(COL_L_W, 636)
-    top.Position = UDim2.fromOffset(14, 58)
-    top.BackgroundTransparency = 1
-    top.BorderSizePixel = 0
-    top.ScrollBarThickness = 5
-    top.ScrollBarImageTransparency = 0.35
-    top.CanvasSize = UDim2.new()
-    top.AutomaticCanvasSize = Enum.AutomaticSize.Y
-    top.Parent = win
-    local topLay = Instance.new("UIListLayout")
-    topLay.Padding = UDim.new(0, 12)
-    topLay.SortOrder = Enum.SortOrder.LayoutOrder
-    topLay.Parent = top
-    Instance.new("UIPadding", top).PaddingRight = UDim.new(0, 8)
+    -- ===================== HUB: sidebar rail + swappable content =====================
+    -- Left: a column of category buttons cloned from the game's own Settings nav
+    -- entries. Right: one content card per category, only the active one shown.
+    -- Native selected-entry look (measured off the game): a warmer gold Fill top +
+    -- a gold subtitle + a thin gold accent bar; unselected = dim top + muted subtitle.
+    local NAV_SEL_TOP = Color3.fromRGB(60, 50, 26)
+    local NAV_SEL_BOT = Color3.fromRGB(14, 12, 10)
+    local NAV_DIM_TOP = Color3.fromRGB(33, 29, 19)
+    local NAV_DIM_BOT = Color3.fromRGB(14, 12, 10)
+    local SUB_SEL     = ACCENT
+    local SUB_DIM     = Color3.fromRGB(204, 200, 178)
 
-    local combatCard, combatRows = section(top, 1, "Combat", "Stick to the boss, parry & dodge", 278)
+    local nav = Instance.new("Frame")
+    nav.Name = "Nav" ; nav.BackgroundTransparency = 1
+    nav.Position = UDim2.fromOffset(NAV_X, PANE_Y)
+    nav.Size = UDim2.fromOffset(NAV_W, PANE_H)
+    nav.Parent = win
+    local navLay = Instance.new("UIListLayout")
+    navLay.Padding = UDim.new(0, 12) ; navLay.SortOrder = Enum.SortOrder.LayoutOrder
+    navLay.Parent = nav
+
+    local content = Instance.new("Frame")
+    content.Name = "Content" ; content.BackgroundTransparency = 1
+    content.Position = UDim2.fromOffset(CONT_X, PANE_Y)
+    content.Size = UDim2.fromOffset(CONT_W, PANE_H)
+    content.Parent = win
+
+    local pages = {}    -- { {page=Frame, select=fn}, ... }
+    local function showPage(rec)
+        for _, p in ipairs(pages) do
+            local on = (p == rec)
+            p.page.Visible = on ; p.select(on)
+        end
+    end
+    -- clone one native Settings sidebar entry; returns the button + setSelected(on)
+    local function navEntry(order, name, sub)
+        local e
+        if entryTpl then
+            e = entryTpl:Clone() ; stripScripts(e)
+            local us = e:FindFirstChildOfClass("UIScale") ; if us then us.Scale = 1 end
+        else
+            e = Instance.new("TextButton") ; e.AutoButtonColor = false ; e.Text = ""
+            e.BackgroundColor3 = Color3.fromRGB(20, 22, 26)
+            Instance.new("UICorner", e).CornerRadius = UDim.new(0, 8)
+        end
+        e.Name = "Nav_" .. name ; e.LayoutOrder = order
+        e.Size = UDim2.new(1, 0, 0, 64) ; e.Visible = true ; e.Parent = nav
+        local t1, t2
+        for _, c in ipairs(e:GetChildren()) do
+            if c:IsA("TextLabel") then if not t1 then t1 = c else t2 = c end end
+        end
+        if t1 then t1.Text = name ; t1.Visible = true ; if labelFont then t1.FontFace = labelFont end end
+        if t2 then t2.Text = sub or "" ; t2.Visible = (sub ~= nil and sub ~= "") end
+        -- force chrome visible (templates grabbed while the menu was faded can be transparent)
+        local grads = {}
+        local fill = e:FindFirstChild("Fill")
+        local edge = e:FindFirstChild("Edge")
+        for _, im in ipairs(e:GetDescendants()) do
+            if im:IsA("ImageLabel") then im.ImageTransparency = 0 ; im.Visible = true end
+            if im:IsA("UIGradient") and fill and im:IsDescendantOf(fill) then
+                grads[#grads + 1] = im
+            end
+        end
+        -- gold accent bar on the left, shown only when this entry is selected
+        local bar = Instance.new("Frame")
+        bar.Name = "AccentBar" ; bar.BorderSizePixel = 0
+        bar.BackgroundColor3 = ACCENT ; bar.ZIndex = 6
+        bar.AnchorPoint = Vector2.new(0, 0.5)
+        bar.Position = UDim2.new(0, 7, 0.5, 0) ; bar.Size = UDim2.fromOffset(4, 30)
+        bar.Visible = false ; bar.Parent = e
+        Instance.new("UICorner", bar).CornerRadius = UDim.new(1, 0)
+        local function setSel(on)
+            for _, g in ipairs(grads) do
+                g.Color = ColorSequence.new(on and NAV_SEL_TOP or NAV_DIM_TOP, on and NAV_SEL_BOT or NAV_DIM_BOT)
+            end
+            if t2 then t2.TextColor3 = on and SUB_SEL or SUB_DIM end
+            bar.Visible = on
+        end
+        return e, setSel
+    end
+    -- a content page = one native section card filling the content panel; returns
+    -- its Rows frame. Clicking the matching sidebar entry shows it.
+    local function newPage(order, navName, navSub, titleTxt, subTxt, listPad)
+        local pageFrame = Instance.new("Frame")
+        pageFrame.Name = "Page_" .. navName ; pageFrame.BackgroundTransparency = 1
+        pageFrame.Size = UDim2.fromScale(1, 1) ; pageFrame.Visible = false
+        pageFrame.Parent = content
+        local card, rows = section(pageFrame, 0, titleTxt or navName, subTxt or navSub or "", PANE_H, listPad)
+        card.Size = UDim2.fromScale(1, 1)        -- fill the page (section sized by offset)
+        card.Position = UDim2.fromScale(0, 0)
+        local entry, setSel = navEntry(order, navName, navSub)
+        local rec = { page = pageFrame, select = setSel }
+        pages[#pages + 1] = rec
+        entry.MouseButton1Click:Connect(function() showPage(rec) end)
+        if #pages == 1 then showPage(rec) end    -- first category is the default view
+        return rows
+    end
+
+    local combatRows = newPage(1, "Combat", "Stick, parry & dodge", "Combat", "Stick to the boss, parry & dodge", 14)
 
     -- master toggle
-    local mRow, mSet, mBtn = newRow(combatRows, "Stick to Boss", "Glue to the boss; beat stun / knockback")
-    mRow.Size = UDim2.new(1, 0, 0, 50)
+    local mRow, mSet, mBtn = newRow(combatRows, "Stick to Boss", "Glue to the boss; beat stun / knockback")  -- row h set below
+    mRow.Size = UDim2.new(1, 0, 0, 56)
     mRow.Position = UDim2.fromOffset(0, 0)
     mSet(S.stickOn)
     mBtn.MouseButton1Click:Connect(function()
@@ -1392,7 +1820,7 @@ local _guiOk, _guiErr = pcall(function()
 
     -- auto parry toggle
     local pRow, pSet, pBtn = newRow(combatRows, "Auto Parry", "Auto-parry parryable attacks (red)")
-    pRow.Size = UDim2.new(1, 0, 0, 50)
+    pRow.Size = UDim2.new(1, 0, 0, 56)
     pRow.Position = UDim2.fromOffset(0, 52)
     pSet(S.autoParry)
     pBtn.MouseButton1Click:Connect(function()
@@ -1401,7 +1829,7 @@ local _guiOk, _guiErr = pcall(function()
 
     -- auto dodge toggle
     local dRow, dSet, dBtn = newRow(combatRows, "Auto Dodge", "Dodge unparryable attacks + Krampus red AoE")
-    dRow.Size = UDim2.new(1, 0, 0, 50)
+    dRow.Size = UDim2.new(1, 0, 0, 56)
     dRow.Position = UDim2.fromOffset(0, 104)
     dSet(S.autoDodge)
     dBtn.MouseButton1Click:Connect(function()
@@ -1409,11 +1837,11 @@ local _guiOk, _guiErr = pcall(function()
     end)
 
     -- Card: Session
-    local sessCard, sessRows = section(top, 2, "Session", "Stay online between fights", 278)
+    local sessRows = newPage(3, "Session", "Stay online", "Session", "Stay online between fights", 14)
 
     -- anti-AFK toggle
     local aRow, aSet, aBtn = newRow(sessRows, "Anti-AFK", "Prevent idle auto-rejoin")
-    aRow.Size = UDim2.new(1, 0, 0, 50)
+    aRow.Size = UDim2.new(1, 0, 0, 56)
     aRow.Position = UDim2.fromOffset(0, 0)
     aSet(S.antiAfk)
     aBtn.MouseButton1Click:Connect(function()
@@ -1422,7 +1850,7 @@ local _guiOk, _guiErr = pcall(function()
 
     -- idle moves toggle (wander/jump/swing while waiting for a boss)
     local iRow, iSet, iBtn = newRow(sessRows, "Idle Moves", "Wander / jump / swing between bosses")
-    iRow.Size = UDim2.new(1, 0, 0, 50)
+    iRow.Size = UDim2.new(1, 0, 0, 56)
     iRow.Position = UDim2.fromOffset(0, 52)
     iSet(S.idleActs)
     iBtn.MouseButton1Click:Connect(function()
@@ -1431,7 +1859,7 @@ local _guiOk, _guiErr = pcall(function()
 
     -- auto respawn toggle (free Respawn on death)
     local rrRow, rrSet, rrBtn = newRow(sessRows, "Auto Respawn", "Instantly pick the free Respawn when you die")
-    rrRow.Size = UDim2.new(1, 0, 0, 50)
+    rrRow.Size = UDim2.new(1, 0, 0, 56)
     rrRow.Position = UDim2.fromOffset(0, 104)
     rrSet(S.autoRespawn)
     rrBtn.MouseButton1Click:Connect(function()
@@ -1440,7 +1868,7 @@ local _guiOk, _guiErr = pcall(function()
 
     -- auto sprint toggle (keep sprint running while moving)
     local spRow, spSet, spBtn = newRow(sessRows, "Auto Sprint", "Keep sprint on while moving")
-    spRow.Size = UDim2.new(1, 0, 0, 50)
+    spRow.Size = UDim2.new(1, 0, 0, 56)
     spRow.Position = UDim2.fromOffset(0, 156)
     spSet(S.autoSprint)
     spBtn.MouseButton1Click:Connect(function()
@@ -1448,11 +1876,11 @@ local _guiOk, _guiErr = pcall(function()
     end)
 
     -- Card: Vision
-    local visCard, visRows = section(top, 3, "Vision", "Outline bosses on the map", 174)
+    local visRows = newPage(4, "Vision", "Outline on map", "Vision", "Outline bosses on the map", 14)
 
     -- boss ESP toggle (outline each boss once it is awake)
     local eRow, eSet, eBtn = newRow(visRows, "Boss ESP", "Outline bosses on spawn (not while dormant)")
-    eRow.Size = UDim2.new(1, 0, 0, 50)
+    eRow.Size = UDim2.new(1, 0, 0, 56)
     eRow.Position = UDim2.fromOffset(0, 0)
     eSet(S.espOn)
     eBtn.MouseButton1Click:Connect(function()
@@ -1461,17 +1889,18 @@ local _guiOk, _guiErr = pcall(function()
 
     -- deep scan toggle: force-stream far bosses so ESP reaches past the stream radius
     local dsRow, dsSet, dsBtn = newRow(visRows, "Deep Scan (far)", "Force-stream distant bosses so ESP shows past render range")
-    dsRow.Size = UDim2.new(1, 0, 0, 50)
+    dsRow.Size = UDim2.new(1, 0, 0, 56)
     dsRow.Position = UDim2.fromOffset(0, 52)
     dsSet(S.deepScan)
     dsBtn.MouseButton1Click:Connect(function()
         S.deepScan = not S.deepScan ; dsSet(S.deepScan) ; saveCfg()
     end)
 
-    -- stick distance stepper (in the Combat card)
+    -- stick distance stepper (in the Combat card). LayoutOrder high so the list
+    -- places it after the three toggles (cloned rows carry a nonzero order).
     local stepRow = Instance.new("Frame")
     stepRow.Size = UDim2.new(1, 0, 0, 44)
-    stepRow.Position = UDim2.fromOffset(0, 158)
+    stepRow.LayoutOrder = 50
     stepRow.BackgroundTransparency = 1
     stepRow.Parent = combatRows
     local stepLab = Instance.new("TextLabel")
@@ -1507,12 +1936,12 @@ local _guiOk, _guiErr = pcall(function()
     plusB.MouseButton1Click:Connect(function() setDist(S.stickDist + 1) end)
 
     -- Card: Alerts
-    local alertCard, alertRows = section(top, 4, "Alerts", "Discord ping on Divine+ loot", 206)
+    local alertRows = newPage(5, "Alerts", "Discord loot ping", "Alerts", "Discord ping on Divine+ loot", 14)
 
     -- divine+ loot webhook: toggle + URL box + test button. Default OFF: this sends
     -- data OUT to a Discord webhook, so it is strictly opt-in.
     local wRow, wSet, wBtn = newRow(alertRows, "Divine+ Alert", "Discord ping on Divine+ loot")
-    wRow.Size = UDim2.new(1, 0, 0, 50)
+    wRow.Size = UDim2.new(1, 0, 0, 56)
     wRow.Position = UDim2.fromOffset(0, 0)
     wSet(S.webhookOn)
     wBtn.MouseButton1Click:Connect(function()
@@ -1522,7 +1951,7 @@ local _guiOk, _guiErr = pcall(function()
     -- webhook URL input (styled to match the dark panel)
     local urlFrame = Instance.new("Frame")
     urlFrame.Size = UDim2.new(1, 0, 0, 38)
-    urlFrame.Position = UDim2.fromOffset(0, 54)
+    urlFrame.LayoutOrder = 50          -- after the Divine+ toggle in the list
     urlFrame.BackgroundColor3 = Color3.fromRGB(22, 24, 30)
     urlFrame.BackgroundTransparency = 0.1
     urlFrame.BorderSizePixel = 0
@@ -1551,6 +1980,7 @@ local _guiOk, _guiErr = pcall(function()
 
     -- test button: fire a sample embed so the user can confirm the URL works
     local testB = nativeBtn(alertRows, "Test webhook", UDim2.new(1, 0, 0, 34), UDim2.fromOffset(0, 96))
+    testB.LayoutOrder = 51            -- after the URL box in the list
     local testLbl = testB:FindFirstChild("Text", true) or testB:FindFirstChildWhichIsA("TextLabel", true)
     local function flashTest(msg)
         if not testLbl then return end
@@ -1564,21 +1994,19 @@ local _guiOk, _guiErr = pcall(function()
         flashTest(ok and "Sent \xe2\x9c\x93" or (err == "Paste a valid https webhook URL first" and "Set URL first" or "Failed"))
     end)
 
-    -- RIGHT COLUMN: one tall "Bosses" card holding the quick toggles, the pick list,
-    -- the global-stock line and the hop button -- so it reads as one native panel.
-    local RIGHT_H = 636
-    local bossCard, bossRows = section(win, 0, "Bosses", "Stick & outline the ones you pick", RIGHT_H)
-    bossCard.Size = UDim2.fromOffset(COL_R_W, RIGHT_H)
-    bossCard.Position = UDim2.fromOffset(COL_R_X, 58)
+    -- Page: Bosses -- quick toggles, the pick list, the global-stock line + hop.
+    local bossRows = newPage(2, "Bosses", "Pick & outline", "Bosses", "Stick & outline the ones you pick")
 
     -- enable-all / disable-all, at the top of the card
     local allOnB  = nativeBtn(bossRows, "Enable all",  UDim2.new(0.5, -4, 0, 32), UDim2.fromOffset(0, 0))
     local allOffB = nativeBtn(bossRows, "Disable all", UDim2.new(0.5, -4, 0, 32), UDim2.new(0.5, 4, 0, 0))
 
-    -- scroll list of per-boss toggles
+    -- scroll list of per-boss toggles. Height follows the page (scale 1 minus the
+    -- top button row and the bottom summary+hop band), so it fits whatever the
+    -- content panel ends up being instead of a hardcoded 444.
     local body = Instance.new("ScrollingFrame")
     body.Name = "Body"
-    body.Size = UDim2.new(1, 0, 0, 444)
+    body.Size = UDim2.new(1, 0, 1, -42 - 72)
     body.Position = UDim2.fromOffset(0, 42)
     body.BackgroundTransparency = 1
     body.BorderSizePixel = 0
@@ -1648,7 +2076,7 @@ local _guiOk, _guiErr = pcall(function()
     capSummary.BackgroundTransparency = 1
     capSummary.RichText = true
     capSummary.Size = UDim2.new(1, 0, 0, 24)
-    capSummary.Position = UDim2.fromOffset(0, 494)
+    capSummary.Position = UDim2.new(0, 0, 1, -66)   -- pinned just above the hop button
     capSummary.TextXAlignment = Enum.TextXAlignment.Center
     capSummary.TextSize = 16
     capSummary.TextColor3 = titleColor or Color3.fromRGB(244, 246, 234)
@@ -1683,7 +2111,7 @@ local _guiOk, _guiErr = pcall(function()
 
     -- server hop button (bottom): switch to a fresh/emptier instance via the game's
     -- own join (lands in-map, not Select-Character). Does NOT reset stock (it's global).
-    local hopB = nativeBtn(bossRows, "Hop to fresh server", UDim2.new(1, 0, 0, 40), UDim2.fromOffset(0, 526))
+    local hopB = nativeBtn(bossRows, "Hop to fresh server", UDim2.new(1, 0, 0, 40), UDim2.new(0, 0, 1, -40))
     local hopLbl = hopB:FindFirstChild("Text", true) or hopB:FindFirstChildWhichIsA("TextLabel", true)
     hopB.MouseButton1Click:Connect(function()
         if hopLbl then hopLbl.Text = "Finding a server..." end
@@ -1695,6 +2123,32 @@ local _guiOk, _guiErr = pcall(function()
             end
         end)
     end)
+
+    -- Page: Misc -- quality-of-life extras that aren't tied to a fight.
+    local miscRows = newPage(6, "Misc", "FPS boost & sleep", "Misc", "Performance & screen extras", 14)
+
+    -- Boost FPS: drop the render quality + strip effects (reversible). Default OFF
+    -- because it changes how the game looks; the engine is wired via HUB.setBoost.
+    local bfRow, bfSet, bfBtn = newRow(miscRows, "Boost FPS", "Drop graphics & strip effects for a smoother grind")
+    bfRow.Size = UDim2.new(1, 0, 0, 56)
+    bfRow.Position = UDim2.fromOffset(0, 0)
+    bfSet(S.boostFps)
+    bfBtn.MouseButton1Click:Connect(function()
+        S.boostFps = not S.boostFps ; bfSet(S.boostFps) ; saveCfg()
+        if HUB.setBoost then pcall(HUB.setBoost, S.boostFps) end
+    end)
+
+    -- Black Screen: a BDM-style sleep overlay (big local clock + live stats). The
+    -- wake tap on the overlay flips this toggle back via HUB.blackSync.
+    local bkRow, bkSet, bkBtn = newRow(miscRows, "Black Screen", "Sleep overlay: local clock + live stats")
+    bkRow.Size = UDim2.new(1, 0, 0, 56)
+    bkRow.Position = UDim2.fromOffset(0, 52)
+    bkSet(S.blackScreen)
+    bkBtn.MouseButton1Click:Connect(function()
+        S.blackScreen = not S.blackScreen ; bkSet(S.blackScreen) ; saveCfg()
+        if HUB.setBlack then pcall(HUB.setBlack, S.blackScreen) end
+    end)
+    HUB.blackSync = function(on) bkSet(on and true or false) end   -- overlay wake -> toggle
 
     -- minimized state: clone the game's OWN HUD "Menu" button and relabel it
     -- "Xuan", so the collapsed panel reads as a native menu button sitting just
