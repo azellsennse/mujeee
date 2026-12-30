@@ -979,6 +979,59 @@ local function setupBlack()
     end
 
     local clockL, dateL
+    -- Images uploaded to Roblox win: an rbxassetid works on ANY executor and after
+    -- a rejoin, and is CDN-cached. The workspace-file path only works while the
+    -- current executor's workspace actually holds Xuan/<file> (it moved Real->
+    -- Potassium once and went blank), so it's just a fallback.
+    -- Use the IMAGE asset ids (a PNG upload makes both a Decal wrapper and the
+    -- underlying Image; ImageLabel.Image needs the Image one -- the Decal ids
+    -- 128604692549393 / 87611369647522 render blank here).
+    local ASSET_IDS = {
+        ["phoenix.png"] = "rbxassetid://110738126588245",
+        ["glow.png"]    = "rbxassetid://107872974129416",
+    }
+    -- local workspace copy (works only while THIS executor's workspace holds the
+    -- file). Used as a fallback until the uploaded rbxassetid clears moderation.
+    local function customAssetFile(rel)
+        local id
+        local ok = pcall(function()
+            if type(isfile) == "function" and not isfile("Xuan/" .. rel) then return end
+            if type(getcustomasset) == "function" then id = getcustomasset("Xuan/" .. rel)
+            elseif type(getsynasset) == "function" then id = getsynasset("Xuan/" .. rel) end
+        end)
+        return (ok and type(id) == "string") and id or nil
+    end
+    -- Prefer the uploaded IMAGE rbxassetid (portable + CDN-cached, confirmed to
+    -- render in-experience); fall back to the local workspace file only when no id
+    -- is mapped. NOTE: IsLoaded reads false in this executor thread even for art
+    -- that actually renders, so it is NOT a reliable readiness signal -- trust the
+    -- id, don't gate on IsLoaded.
+    local function applyAsset(label, rel)
+        label.Image = ASSET_IDS[rel] or customAssetFile(rel) or ""
+    end
+
+    -- boss roster lookup (id == MobType attribute) so the "farming at" panel can
+    -- show a pretty name + level instead of the raw MobType key.
+    local bossNameById, bossLvById = {}, {}
+    for _, b in ipairs(ROSTER) do bossNameById[b.id] = b.name ; bossLvById[b.id] = b.lv end
+
+    -- shared loot feed: every "You received X!" item is pushed here (see
+    -- setupDropAlert.onNotify), independent of the Discord webhook, so the sleep
+    -- screen's drop feed fills even with the webhook OFF. Kept on HUB so history
+    -- survives a rebuild/reload; capped so it can't grow without bound.
+    HUB.dropLog = HUB.dropLog or {}
+    HUB.pushDrop = function(name, rarity, color, amount)
+        local log = HUB.dropLog
+        log[#log + 1] = {
+            name   = tostring(name or "?"),
+            rarity = rarity and tostring(rarity) or "Drop",
+            color  = (typeof(color) == "Color3") and color or Color3.fromRGB(240, 196, 92),
+            amount = tonumber(amount) or 1,
+        }
+        while #log > 14 do table.remove(log, 1) end
+        if HUB.blackFeedRender then pcall(HUB.blackFeedRender) end
+    end
+
     local function build()
         if HUB.blackGui and HUB.blackGui.Parent then return HUB.blackGui end
         local g = Instance.new("ScreenGui")
@@ -989,48 +1042,143 @@ local function setupBlack()
         -- input, so the bot's own clicks (M1 attacks, parry) pass straight through
         -- to the game and keep farming -- and no synthetic click can wake the
         -- overlay by accident. Waking is a deliberate button/key only.
+        local GOLD = Color3.fromRGB(240, 196, 92)
+        local DIM  = Color3.fromRGB(150, 156, 168)
+
+        -- plain Frame with Active=false: it COVERS the view but does NOT capture
+        -- input, so the bot's own clicks (M1 attacks, parry) pass straight through
+        -- to the game and keep farming -- and no synthetic click can wake the
+        -- overlay by accident. Waking is a deliberate button/key only.
+        -- ZIndexBehavior.Sibling: a top-level child and its whole subtree draw above
+        -- any sibling with a lower ZIndex, so giving the text/emblem a higher ZIndex
+        -- than the character backdrop keeps everything readable without per-label fuss.
         local bg = Instance.new("Frame")
         bg.Name = "BG" ; bg.Active = false
         bg.Size = UDim2.fromScale(1, 1) ; bg.BorderSizePixel = 0
-        bg.BackgroundColor3 = Color3.fromRGB(5, 6, 8) ; bg.Parent = g
+        bg.BackgroundColor3 = Color3.fromRGB(4, 5, 7) ; bg.ZIndex = 1 ; bg.Parent = g
+        -- faint top-to-bottom gradient so the void has depth instead of flat black
+        local bgGrad = Instance.new("UIGradient")
+        bgGrad.Rotation = 90
+        bgGrad.Color = ColorSequence.new(Color3.fromRGB(12, 14, 20), Color3.fromRGB(3, 3, 5))
+        bgGrad.Parent = bg
 
-        -- center stack: clock + date + subtitle
+        local TS = game:GetService("TweenService")
+        -- a tween that ping-pongs forever (RepeatCount -1, Reverses). It lives as
+        -- long as the instance does, so it stops for free when the overlay is torn
+        -- down -- no manual loop/token to leak.
+        local function pulse(obj, props, dur)
+            TS:Create(obj, TweenInfo.new(dur, Enum.EasingStyle.Sine,
+                Enum.EasingDirection.InOut, -1, true), props):Play()
+        end
+
+        -- centered emblem: soft gold glow (radial PNG) behind the phoenix logo
+        local emb = Instance.new("Frame")
+        emb.Name = "Emblem" ; emb.BackgroundTransparency = 1
+        emb.AnchorPoint = Vector2.new(0.5, 0.5)
+        emb.Position = UDim2.fromScale(0.5, 0.40)
+        emb.Size = UDim2.fromOffset(230, 230)
+        emb.ZIndex = 3 ; emb.Parent = bg
+        do
+            local gl = Instance.new("ImageLabel")
+            gl.Name = "Glow" ; gl.BackgroundTransparency = 1
+            gl.AnchorPoint = Vector2.new(0.5, 0.5)
+            gl.Position = UDim2.fromScale(0.5, 0.5)
+            gl.Size = UDim2.fromScale(2.0, 2.0)      -- glow spills well past the logo
+            gl.ImageTransparency = 0.30
+            gl.ZIndex = 3 ; gl.Parent = emb
+            applyAsset(gl, "glow.png")
+            -- the phoenix stays still (user wants a loading-style spinner, not a
+            -- floating logo); only a faint brightness flicker on the glow.
+            pulse(gl, { ImageTransparency = 0.18 }, 2.2)
+        end
+        do
+            local pe = Instance.new("ImageLabel")
+            pe.Name = "Phoenix" ; pe.BackgroundTransparency = 1
+            pe.AnchorPoint = Vector2.new(0.5, 0.5)
+            pe.Position = UDim2.fromScale(0.5, 0.5)
+            pe.Size = UDim2.fromScale(1, 1)
+            pe.ScaleType = Enum.ScaleType.Fit
+            pe.ZIndex = 4 ; pe.Parent = emb
+            applyAsset(pe, "phoenix.png")
+        end
+        -- BDM-style sleep-mode loader: a glowing ember orbits the emblem on a faint
+        -- ring (like the red dot circling the sword). One invisible frame holds the
+        -- dots and spins forever; the dots ride around with it, and a short tail of
+        -- smaller/fainter dots behind the lead ember fakes the comet trail.
+        do
+            local ring = Instance.new("Frame")
+            ring.Name = "Ring" ; ring.BackgroundTransparency = 1
+            ring.AnchorPoint = Vector2.new(0.5, 0.5)
+            ring.Position = UDim2.fromScale(0.5, 0.5)
+            ring.Size = UDim2.fromScale(1.2, 1.2)
+            ring.ZIndex = 3 ; ring.Parent = emb
+            Instance.new("UICorner", ring).CornerRadius = UDim.new(1, 0)
+            local rs = Instance.new("UIStroke")
+            rs.Color = Color3.fromRGB(255, 96, 60) ; rs.Thickness = 1.5
+            rs.Transparency = 0.74 ; rs.Parent = ring
+
+            local orbit = Instance.new("Frame")
+            orbit.Name = "Orbit" ; orbit.BackgroundTransparency = 1
+            orbit.AnchorPoint = Vector2.new(0.5, 0.5)
+            orbit.Position = UDim2.fromScale(0.5, 0.5)
+            orbit.Size = UDim2.fromScale(1.2, 1.2)
+            orbit.ZIndex = 6 ; orbit.Parent = emb
+            -- {angle behind lead (deg), size px, transparency}
+            local comet = { {0, 30, 0.05}, {-12, 23, 0.36}, {-24, 16, 0.58}, {-36, 11, 0.76} }
+            for _, c in ipairs(comet) do
+                local a, sz, tr = math.rad(c[1]), c[2], c[3]
+                local dot = Instance.new("ImageLabel")
+                dot.BackgroundTransparency = 1
+                dot.AnchorPoint = Vector2.new(0.5, 0.5)
+                -- place on the ring: angle 0 = top, measured clockwise
+                dot.Position = UDim2.fromScale(0.5 + 0.5 * math.sin(a), 0.5 - 0.5 * math.cos(a))
+                dot.Size = UDim2.fromOffset(sz, sz)
+                dot.ImageColor3 = Color3.fromRGB(255, 120, 64)
+                dot.ImageTransparency = tr
+                dot.ZIndex = 6 ; dot.Parent = orbit
+                applyAsset(dot, "glow.png")      -- radial PNG = soft ember dot
+            end
+            -- continuous clockwise spin; no reverse so 360==0 loops seamlessly
+            TS:Create(orbit, TweenInfo.new(2.6, Enum.EasingStyle.Linear,
+                Enum.EasingDirection.InOut, -1, false), { Rotation = 360 }):Play()
+        end
+
+        -- clock + date (top, above the emblem)
         local clockFrame = Instance.new("Frame")
         clockFrame.BackgroundTransparency = 1
         clockFrame.AnchorPoint = Vector2.new(0.5, 0)
-        clockFrame.Position = UDim2.fromScale(0.5, 0.13)
-        clockFrame.Size = UDim2.fromScale(0.7, 0.2)
-        clockFrame.Parent = bg
+        clockFrame.Position = UDim2.fromScale(0.5, 0.065)
+        clockFrame.Size = UDim2.fromScale(0.52, 0.12)
+        clockFrame.ZIndex = 5 ; clockFrame.Parent = bg
         clockL = Instance.new("TextLabel")
         clockL.BackgroundTransparency = 1 ; clockL.Size = UDim2.fromScale(1, 1)
         clockL.Font = Enum.Font.GothamBlack ; clockL.TextScaled = true
         clockL.TextColor3 = Color3.fromRGB(244, 246, 234) ; clockL.Text = "--:--"
-        clockL.Parent = clockFrame
+        clockL.ZIndex = 5 ; clockL.Parent = clockFrame
         dateL = Instance.new("TextLabel")
         dateL.BackgroundTransparency = 1
         dateL.AnchorPoint = Vector2.new(0.5, 0)
-        dateL.Position = UDim2.fromScale(0.5, 0.34)
-        dateL.Size = UDim2.fromScale(0.7, 0.04)
+        dateL.Position = UDim2.fromScale(0.5, 0.185)
+        dateL.Size = UDim2.fromScale(0.7, 0.028)
         dateL.Font = Enum.Font.GothamMedium ; dateL.TextScaled = true
-        dateL.TextColor3 = Color3.fromRGB(150, 156, 168) ; dateL.Text = ""
-        dateL.Parent = bg
+        dateL.TextColor3 = DIM ; dateL.Text = "" ; dateL.ZIndex = 5 ; dateL.Parent = bg
         local subL = Instance.new("TextLabel")
         subL.BackgroundTransparency = 1
         subL.AnchorPoint = Vector2.new(0.5, 0)
-        subL.Position = UDim2.fromScale(0.5, 0.40)
-        subL.Size = UDim2.fromScale(0.7, 0.03)
+        subL.Position = UDim2.fromScale(0.5, 0.555)
+        subL.Size = UDim2.fromScale(0.8, 0.03)
         subL.Font = Enum.Font.GothamBold ; subL.TextSize = 16
-        subL.TextColor3 = Color3.fromRGB(240, 196, 92)
-        subL.Text = "\xE2\x9C\xA6  Sleep Mode  \xE2\x80\xA2  Xuan is still grinding"
-        subL.Parent = bg
+        subL.TextColor3 = GOLD
+        subL.Text = "Sleep Mode   \xE2\x80\xA2   Xuan is still grinding"
+        subL.ZIndex = 5 ; subL.Parent = bg
 
-        -- stat panel (centered column under the clock)
+        -- stat panel (centered column under the emblem)
         local panel = Instance.new("Frame")
         panel.Name = "Stats" ; panel.BackgroundTransparency = 1
         panel.AnchorPoint = Vector2.new(0.5, 0)
-        panel.Position = UDim2.fromScale(0.5, 0.48)
-        panel.Size = UDim2.fromOffset(320, 300)
-        panel.Parent = bg
+        panel.Position = UDim2.fromScale(0.5, 0.605)
+        panel.Size = UDim2.fromOffset(330, 260)
+        panel.ZIndex = 5 ; panel.Parent = bg
         local pl = Instance.new("UIListLayout")
         pl.Padding = UDim.new(0, 4) ; pl.SortOrder = Enum.SortOrder.LayoutOrder
         pl.HorizontalAlignment = Enum.HorizontalAlignment.Center ; pl.Parent = panel
@@ -1044,6 +1192,109 @@ local function setupBlack()
         -- rarity line is created lazily on first successful tally (see update)
         HUB.blackRarityParent = panel
 
+        -- ---- red zone: which boss we're AFK-farming (bottom-left corner) ----
+        local bossBox = Instance.new("Frame")
+        bossBox.Name = "BossBox" ; bossBox.AnchorPoint = Vector2.new(0, 1)
+        bossBox.Position = UDim2.fromScale(0.018, 0.955)
+        bossBox.Size = UDim2.fromOffset(310, 92)
+        bossBox.BackgroundColor3 = Color3.fromRGB(14, 13, 10)
+        bossBox.BackgroundTransparency = 0.18 ; bossBox.BorderSizePixel = 0
+        bossBox.ZIndex = 5 ; bossBox.Parent = bg
+        Instance.new("UICorner", bossBox).CornerRadius = UDim.new(0, 12)
+        local bbStroke = Instance.new("UIStroke")
+        bbStroke.Color = GOLD ; bbStroke.Thickness = 1 ; bbStroke.Transparency = 0.5
+        bbStroke.Parent = bossBox
+        local bbPad = Instance.new("UIPadding")
+        bbPad.PaddingLeft = UDim.new(0, 14) ; bbPad.PaddingRight = UDim.new(0, 12)
+        bbPad.PaddingTop = UDim.new(0, 10) ; bbPad.Parent = bossBox
+        local bbTitle = Instance.new("TextLabel")
+        bbTitle.BackgroundTransparency = 1 ; bbTitle.Size = UDim2.new(1, 0, 0, 16)
+        bbTitle.TextXAlignment = Enum.TextXAlignment.Left
+        bbTitle.Font = Enum.Font.GothamBold ; bbTitle.TextSize = 12
+        bbTitle.TextColor3 = DIM ; bbTitle.Text = "FARMING AT"
+        bbTitle.ZIndex = 5 ; bbTitle.Parent = bossBox
+        local bossNameL = Instance.new("TextLabel")
+        bossNameL.BackgroundTransparency = 1 ; bossNameL.Position = UDim2.fromOffset(0, 20)
+        bossNameL.Size = UDim2.new(1, 0, 0, 26)
+        bossNameL.TextXAlignment = Enum.TextXAlignment.Left
+        bossNameL.TextTruncate = Enum.TextTruncate.AtEnd
+        bossNameL.Font = Enum.Font.GothamBlack ; bossNameL.TextSize = 20
+        bossNameL.TextColor3 = GOLD ; bossNameL.Text = "Idle"
+        bossNameL.ZIndex = 5 ; bossNameL.Parent = bossBox
+        local bossSubL = Instance.new("TextLabel")
+        bossSubL.BackgroundTransparency = 1 ; bossSubL.Position = UDim2.fromOffset(0, 48)
+        bossSubL.Size = UDim2.new(1, 0, 0, 16)
+        bossSubL.TextXAlignment = Enum.TextXAlignment.Left
+        bossSubL.Font = Enum.Font.GothamMedium ; bossSubL.TextSize = 13
+        bossSubL.TextColor3 = DIM ; bossSubL.Text = "Stick is off"
+        bossSubL.ZIndex = 5 ; bossSubL.Parent = bossBox
+        HUB.blackBossName, HUB.blackBossSub = bossNameL, bossSubL
+
+        -- ---- green zone: live chest/loot drop feed (right edge) ----
+        local feed = Instance.new("Frame")
+        feed.Name = "DropFeed" ; feed.BackgroundTransparency = 1
+        feed.AnchorPoint = Vector2.new(1, 0)
+        feed.Position = UDim2.fromScale(0.982, 0.085)
+        feed.Size = UDim2.fromScale(0.215, 0.82)
+        feed.ZIndex = 5 ; feed.Parent = bg
+        local feedTitle = Instance.new("TextLabel")
+        feedTitle.BackgroundTransparency = 1 ; feedTitle.Size = UDim2.new(1, 0, 0, 20)
+        feedTitle.TextXAlignment = Enum.TextXAlignment.Right
+        feedTitle.Font = Enum.Font.GothamBold ; feedTitle.TextSize = 13
+        feedTitle.TextColor3 = GOLD ; feedTitle.Text = "RECENT DROPS"
+        feedTitle.ZIndex = 5 ; feedTitle.Parent = feed
+        local feedList = Instance.new("Frame")
+        feedList.Name = "List" ; feedList.BackgroundTransparency = 1
+        feedList.Position = UDim2.fromOffset(0, 28)
+        feedList.Size = UDim2.new(1, 0, 1, -28)
+        feedList.ZIndex = 5 ; feedList.Parent = feed
+        local fl = Instance.new("UIListLayout")
+        fl.Padding = UDim.new(0, 7) ; fl.SortOrder = Enum.SortOrder.LayoutOrder
+        fl.HorizontalAlignment = Enum.HorizontalAlignment.Right ; fl.Parent = feedList
+
+        -- build one loot card (mirrors the game's "LEGENDARY / You received X!" banner)
+        local function feedCard(entry, order)
+            local card = Instance.new("Frame")
+            card.Size = UDim2.new(1, 0, 0, 50)
+            card.BackgroundColor3 = Color3.fromRGB(15, 15, 19)
+            card.BackgroundTransparency = 0.12 ; card.BorderSizePixel = 0
+            card.LayoutOrder = order ; card.ZIndex = 5 ; card.Parent = feedList
+            Instance.new("UICorner", card).CornerRadius = UDim.new(0, 8)
+            local stripe = Instance.new("Frame")        -- rarity-coloured left edge
+            stripe.Size = UDim2.new(0, 4, 1, 0) ; stripe.BorderSizePixel = 0
+            stripe.BackgroundColor3 = entry.color ; stripe.ZIndex = 6 ; stripe.Parent = card
+            local rar = Instance.new("TextLabel")
+            rar.BackgroundTransparency = 1 ; rar.Position = UDim2.fromOffset(14, 6)
+            rar.Size = UDim2.new(1, -20, 0, 14)
+            rar.TextXAlignment = Enum.TextXAlignment.Left
+            rar.Font = Enum.Font.GothamBlack ; rar.TextSize = 11
+            rar.TextColor3 = entry.color ; rar.Text = string.upper(entry.rarity)
+            rar.ZIndex = 6 ; rar.Parent = card
+            local nm = Instance.new("TextLabel")
+            nm.BackgroundTransparency = 1 ; nm.Position = UDim2.fromOffset(14, 22)
+            nm.Size = UDim2.new(1, -20, 0, 22)
+            nm.TextXAlignment = Enum.TextXAlignment.Left ; nm.TextTruncate = Enum.TextTruncate.AtEnd
+            nm.Font = Enum.Font.GothamBold ; nm.TextSize = 14
+            nm.TextColor3 = Color3.fromRGB(236, 238, 244)
+            nm.Text = entry.name .. (entry.amount > 1 and ("  x" .. entry.amount) or "")
+            nm.ZIndex = 6 ; nm.Parent = card
+        end
+        -- redraw the feed from the shared log, newest at the top (~8 fit on screen)
+        HUB.blackFeedRender = function()
+            if not feedList or not feedList.Parent then return end
+            for _, c in ipairs(feedList:GetChildren()) do
+                if c:IsA("Frame") then c:Destroy() end
+            end
+            local log = HUB.dropLog or {}
+            local shown = 0
+            for i = #log, 1, -1 do
+                shown = shown + 1
+                feedCard(log[i], shown)
+                if shown >= 8 then break end
+            end
+        end
+        HUB.blackFeedRender()
+
         local function doWake()
             S.blackScreen = false ; saveCfg()
             if HUB.setBlack then HUB.setBlack(false) end
@@ -1055,14 +1306,14 @@ local function setupBlack()
         local wake = Instance.new("TextButton")
         wake.Name = "Wake" ; wake.AutoButtonColor = false
         wake.AnchorPoint = Vector2.new(0.5, 1)
-        wake.Position = UDim2.fromScale(0.5, 0.93)
+        wake.Position = UDim2.fromScale(0.5, 0.95)
         wake.Size = UDim2.fromOffset(240, 46)
         wake.BackgroundColor3 = Color3.fromRGB(18, 20, 26)
         wake.BackgroundTransparency = 0.25 ; wake.BorderSizePixel = 0
         wake.Font = Enum.Font.GothamBold ; wake.TextSize = 16
         wake.TextColor3 = Color3.fromRGB(230, 234, 242)
-        wake.Text = "\xE2\x98\xBD  Tap to wake"
-        wake.Parent = bg
+        wake.Text = "Tap to wake"
+        wake.ZIndex = 6 ; wake.Parent = bg
         Instance.new("UICorner", wake).CornerRadius = UDim.new(0, 10)
         local wStroke = Instance.new("UIStroke")
         wStroke.Color = Color3.fromRGB(90, 96, 110) ; wStroke.Thickness = 1.2
@@ -1103,6 +1354,20 @@ local function setupBlack()
                 for r, n in pairs(t) do parts[#parts + 1] = r .. " " .. n end
                 mkRow(HUB.blackRarityParent, 8, "__rarity", "Items")
                 statLabels.__rarity.Text = table.concat(parts, "  ")
+            end
+        end)
+        pcall(function()
+            -- red zone: current AFK boss. curTarget is the live MobType the stick is
+            -- glued to ("-" when the stick is off / not on a boss).
+            if not HUB.blackBossName then return end
+            local id = curTarget
+            if not S.stickOn or not id or id == "-" then
+                HUB.blackBossName.Text = "Idle"
+                HUB.blackBossSub.Text = "Stick is off"
+            else
+                HUB.blackBossName.Text = bossNameById[id] or id
+                local lv = bossLvById[id]
+                HUB.blackBossSub.Text = lv and ("Level " .. lv) or "Farming"
             end
         end)
     end
@@ -1278,6 +1543,22 @@ local function setupDropAlert()
 
     -- live handler, re-bound every load so it reads the CURRENT S and GEN.
     HUB.onNotify = function(data)
+        -- feed capture: every "You received X!" item is pushed to the sleep-screen
+        -- loot feed, independent of (and BEFORE) the Discord webhook gate, so the
+        -- feed fills even with the webhook off. Own short dedup: a stack can Notify
+        -- twice. The inner `return` only skips the push, not the webhook below.
+        if type(data) == "table" and data.Kind == "Item" and data.ItemId and HUB.pushDrop then
+            pcall(function()
+                local now = os.clock()
+                HUB.lastFeed = HUB.lastFeed or {}
+                if HUB.lastFeed[data.ItemId] and now - HUB.lastFeed[data.ItemId] < 4 then return end
+                HUB.lastFeed[data.ItemId] = now
+                local _, rn2 = Rarities.FindItem(data.ItemId)
+                local info2 = rn2 and Rarities.Info[rn2]
+                local d2 = itemData(data.Category, data.ItemId)
+                HUB.pushDrop((d2 and d2.DisplayName) or data.ItemId, rn2, info2 and info2.Color, data.Amount or 1)
+            end)
+        end
         if not S.webhookOn then return end
         if type(data) ~= "table" or data.Kind ~= "Item" or not data.ItemId then return end
         local _, rn = Rarities.FindItem(data.ItemId)
