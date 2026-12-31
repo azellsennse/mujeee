@@ -35,6 +35,7 @@ if HUB.vfxConn then pcall(function() HUB.vfxConn:Disconnect() end) end
 if HUB.wkConn then pcall(function() HUB.wkConn:Disconnect() end) end
 if HUB.reviveConn then pcall(function() HUB.reviveConn:Disconnect() end) end
 if HUB.sprintConn then pcall(function() HUB.sprintConn:Disconnect() end) end
+if HUB.wbVfxConn then pcall(function() HUB.wbVfxConn:Disconnect() end) ; HUB.wbVfxConn = nil end
 -- Misc engines: drop the old DescendantAdded (FPS boost) + clock loop/overlay so
 -- a re-execute never stacks a second effect-stripper or a second black screen.
 if HUB.boostAddConn then pcall(function() HUB.boostAddConn:Disconnect() end) end
@@ -160,6 +161,8 @@ local S = {
     autoSprint = false,      -- keep sprint running while moving; default OFF (opt-in)
     boostFps = false,        -- Misc: strip effects + drop render quality for FPS; default OFF (changes look, opt-in)
     blackScreen = false,     -- Misc: BDM-style black overlay with a live clock + stats; default OFF (opt-in)
+    bossAlertOn = true,
+    bossHookUrl = "https://discord.com/api/webhooks/1588163769375399998/dVweLBXLXipsvuEX5n06WoSMyW8jeF0-TAK4K1rLwcIVyv671KA3bq_VgSTAUQS5IpsR",
 }
 local function bossOn(id)
     local v = S.enabled[id]
@@ -190,6 +193,8 @@ local function loadCfg()
                 if data.autoSprint ~= nil then S.autoSprint = data.autoSprint and true or false end
                 if data.boostFps ~= nil then S.boostFps = data.boostFps and true or false end
                 if data.blackScreen ~= nil then S.blackScreen = data.blackScreen and true or false end
+                if data.bossAlertOn ~= nil then S.bossAlertOn = data.bossAlertOn and true or false end
+                if type(data.bossHookUrl) == "string" and data.bossHookUrl ~= "" then S.bossHookUrl = data.bossHookUrl end
                 if type(data.enabled) == "table" then S.enabled = data.enabled end
             end
         end
@@ -1602,6 +1607,231 @@ local function setupDropAlert()
 end
 pcall(setupDropAlert)
 
+local function setupWorldBossAlert()
+    local RS = game:GetService("ReplicatedStorage")
+    local worldBosses = {}
+    local floorBoss
+    pcall(function()
+        local data = RS:WaitForChild("Modules", 5):WaitForChild("Data", 5)
+        local mobsData = data:WaitForChild("Mobs", 5)
+        local defs = {}
+        for _, mod in ipairs(mobsData:GetDescendants()) do
+            if mod:IsA("ModuleScript") then
+                local ok, def = pcall(require, mod)
+                if ok and type(def) == "table" then
+                    defs[mod.Name] = def
+                    if def.worldBoss then
+                        worldBosses[mod.Name] = { name = tostring(def.displayName or mod.Name), lv = tonumber(def.level) }
+                    end
+                end
+            end
+        end
+        local okPacks, packs = pcall(require, data:FindFirstChild("StorePacks"))
+        if okPacks and type(packs) == "table" and type(packs.SummonBosses) == "table" then
+            for _, entry in pairs(packs.SummonBosses) do
+                if type(entry) == "table" and type(entry.Boss) == "string" then
+                    local def = defs[entry.Boss]
+                    local info = worldBosses[entry.Boss] or {
+                        name = tostring((def and def.displayName) or entry.Name or entry.Boss),
+                        lv = def and tonumber(def.level),
+                    }
+                    if type(entry.Where) == "string" then info.where = entry.Where end
+                    worldBosses[entry.Boss] = info
+                end
+            end
+            if type(packs.SummonBoss) == "table" and type(packs.SummonBoss.Boss) == "string" then
+                floorBoss = packs.SummonBoss.Boss
+            end
+        end
+    end)
+    local KNOWN = {
+        FireKing = { "Lord of Cinder", 50, "the Ember Clearing" },
+        Skaldris = { "Skaldris", 100, "Shatterstone Quarry" },
+        Duneworm = { "Dune Worm", 150, "the Cliff Dunes" },
+    }
+    for id, k in pairs(KNOWN) do
+        if not worldBosses[id] then worldBosses[id] = { name = k[1], lv = k[2], where = k[3] } end
+    end
+    HUB.worldBosses = worldBosses
+
+    local MERGE_SECONDS = 120
+    local NOTICE_REPEAT_SECONDS = 300
+    local GATHER_SECONDS = 4
+    HUB.wbSent = HUB.wbSent or {}
+    HUB.wbSeenModels = HUB.wbSeenModels or setmetatable({}, { __mode = "k" })
+    local pending = {}
+    local placeName
+
+    local function isCurrentRun()
+        return _G.XuanBossStick ~= nil and _G.XuanBossStick.gen == GEN
+    end
+
+    local function floorName()
+        if placeName then return placeName end
+        local ok, info = pcall(function()
+            return game:GetService("MarketplaceService"):GetProductInfo(game.PlaceId)
+        end)
+        placeName = (ok and type(info) == "table" and info.Name) or game.Name
+        return placeName
+    end
+
+    local function postEmbed(embed)
+        local req = request or http_request or (syn and syn.request)
+        if not req then return false, "no http function" end
+        local url = S.bossHookUrl
+        if type(url) ~= "string" or not url:match("^https://") then return false, "bad url" end
+        HUB.lastWorldBossEmbed = embed
+        local body = HttpService:JSONEncode({ username = "Xuan World Boss", embeds = { embed } })
+        task.spawn(function()
+            pcall(function()
+                req({ Url = url, Method = "POST", Headers = { ["Content-Type"] = "application/json" }, Body = body })
+            end)
+        end)
+        return true
+    end
+
+    local TITLES = {
+        spawn = "World Boss Spawned",
+        up = "World Boss Is Up",
+        notice = "World Boss Notice",
+        test = "World Boss Alert Test",
+    }
+
+    local function buildEmbed(rec)
+        local info = rec.bossId and worldBosses[rec.bossId]
+        local bossName = (info and info.name) or rec.bossId
+        local fields = {}
+        if bossName then
+            fields[#fields + 1] = {
+                name = "Boss",
+                value = bossName .. ((info and info.lv) and ("  \xe2\x80\xa2  Lv " .. info.lv) or ""),
+                inline = true,
+            }
+        end
+        fields[#fields + 1] = { name = "Floor", value = tostring(floorName() or "?"), inline = true }
+        if info and info.where then
+            fields[#fields + 1] = { name = "Location", value = (string.gsub(info.where, "^%l", string.upper)), inline = true }
+        end
+        fields[#fields + 1] = { name = "Players", value = #Players:GetPlayers() .. " / " .. Players.MaxPlayers, inline = true }
+        if rec.text then
+            fields[#fields + 1] = { name = "Announcement", value = string.sub(rec.text, 1, 1000), inline = false }
+        end
+        local joinUrl = "https://www.roblox.com/games/start?placeId=" .. game.PlaceId .. "&gameInstanceId=" .. game.JobId
+        fields[#fields + 1] = { name = "Server", value = "[Join this server](" .. joinUrl .. ")\n`" .. game.JobId .. "`", inline = false }
+        return {
+            title = TITLES[rec.kind] or "World Boss",
+            description = bossName and ("**" .. bossName .. "**") or nil,
+            color = 16743997,
+            fields = fields,
+            footer = { text = "Xuan \xe2\x80\xa2 Ascendia" },
+            timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+        }
+    end
+
+    local function sentRecently(key, window)
+        local at = HUB.wbSent[game.JobId .. ":" .. key]
+        return at ~= nil and os.time() - at < window
+    end
+
+    local function scheduleFlush(key, rec)
+        task.delay(GATHER_SECONDS, function()
+            if pending[key] ~= rec then return end
+            pending[key] = nil
+            if not (S.bossAlertOn and isCurrentRun()) then return end
+            HUB.wbSent[game.JobId .. ":" .. key] = os.time()
+            if rec.kind ~= "notice" then HUB.wbLastSpawnAt = os.clock() end
+            postEmbed(buildEmbed(rec))
+        end)
+    end
+
+    local function reportSpawn(bossId, kind)
+        if not (S.bossAlertOn and isCurrentRun()) or type(bossId) ~= "string" then return end
+        if sentRecently(bossId, MERGE_SECONDS) then return end
+        local rec = pending[bossId]
+        if rec then
+            if kind == "spawn" then rec.kind = "spawn" end
+            return
+        end
+        rec = { bossId = bossId, kind = kind }
+        pending[bossId] = rec
+        scheduleFlush(bossId, rec)
+    end
+
+    local function bossFromText(text)
+        local low = string.lower(text)
+        for id, info in pairs(worldBosses) do
+            if string.find(low, string.lower(info.name), 1, true) then return id end
+        end
+        return nil
+    end
+
+    local function reportNotice(text)
+        if not (S.bossAlertOn and isCurrentRun()) then return end
+        for key, rec in pairs(pending) do
+            if rec.kind ~= "notice" and not rec.text then rec.text = text ; return end
+        end
+        if os.clock() - (HUB.wbLastSpawnAt or -1e9) < 60 then return end
+        local key = "notice:" .. text
+        if pending[key] or sentRecently(key, NOTICE_REPEAT_SECONDS) then return end
+        local rec = { kind = "notice", text = text, bossId = bossFromText(text) }
+        pending[key] = rec
+        scheduleFlush(key, rec)
+    end
+
+    HUB.wbReportSpawn, HUB.wbReportNotice = reportSpawn, reportNotice
+
+    pcall(function()
+        local NetRay = require(RS.Modules.Packages.NetRay)
+        local vfx = NetRay:GetEvent("VFX")
+        if not vfx then return end
+        HUB.wbVfxConn = vfx:OnEvent(function(p)
+            if type(p) ~= "table" then return end
+            if p.Request == "WorldBossPreload" and type(p.Boss) == "string" then
+                reportSpawn(p.Boss, "spawn")
+            elseif p.Request == "WorldBossNotice" and type(p.Text) == "string" then
+                reportNotice(p.Text)
+            elseif type(p.Request) == "string" then
+                local id = string.match(p.Request, "^(.+)Rise$") or string.match(p.Request, "^(.+)Wake$")
+                if id and worldBosses[id] then reportSpawn(id, "spawn") end
+            end
+        end)
+    end)
+
+    task.spawn(function()
+        local wasOn = false
+        while isCurrentRun() do
+            if S.bossAlertOn then
+                local firstPass = not wasOn
+                local alive = workspace:FindFirstChild("Alive")
+                local mobs = alive and alive:FindFirstChild("Mobs")
+                if mobs then
+                    for _, m in ipairs(mobs:GetChildren()) do
+                        local mt = m:IsA("Model") and m:GetAttribute("MobType")
+                        if mt and worldBosses[mt] and not HUB.wbSeenModels[m] and not m:GetAttribute("Asleep") then
+                            local h = m:FindFirstChildOfClass("Humanoid")
+                            if h and h.Health > 0 then
+                                HUB.wbSeenModels[m] = true
+                                reportSpawn(mt, firstPass and "up" or "spawn")
+                            end
+                        end
+                    end
+                end
+            end
+            wasOn = S.bossAlertOn
+            task.wait(1)
+        end
+    end)
+
+    HUB.sendWorldBossTest = function()
+        if type(S.bossHookUrl) ~= "string" or not S.bossHookUrl:match("^https://") then
+            return false, "Paste a valid https webhook URL first"
+        end
+        local testBoss = (floorBoss and worldBosses[floorBoss]) and floorBoss or next(worldBosses)
+        return postEmbed(buildEmbed({ kind = "test", bossId = testBoss }))
+    end
+end
+pcall(setupWorldBossAlert)
+
 -- ---------------------------------------------------------------- server hop
 -- Server hop. NOTE: the capped-drop stock (Rhitta/TuskPet "<item>Left") is GLOBAL,
 -- shared across every server -- the admin "Remove copies" panel literally says the
@@ -2217,7 +2447,7 @@ local _guiOk, _guiErr = pcall(function()
     plusB.MouseButton1Click:Connect(function() setDist(S.stickDist + 1) end)
 
     -- Card: Alerts
-    local alertRows = newPage(5, "Alerts", "Discord loot ping", "Alerts", "Discord ping on Divine+ loot", 14)
+    local alertRows = newPage(5, "Alerts", "Loot & world boss ping", "Alerts", "Discord ping on Divine+ loot & world boss spawns", 14)
 
     -- divine+ loot webhook: toggle + URL box + test button. Default OFF: this sends
     -- data OUT to a Discord webhook, so it is strictly opt-in.
@@ -2274,6 +2504,42 @@ local _guiOk, _guiErr = pcall(function()
         if HUB.sendTest then ok, err = HUB.sendTest() end
         flashTest(ok and "Sent \xe2\x9c\x93" or (err == "Paste a valid https webhook URL first" and "Set URL first" or "Failed"))
     end)
+
+    do
+        local wbRow, wbSet, wbBtn = newRow(alertRows, "World Boss Alert", "Discord ping when a world boss spawns")
+        wbRow.Size = UDim2.new(1, 0, 0, 56)
+        wbRow.LayoutOrder = 60
+        wbSet(S.bossAlertOn)
+        wbBtn.MouseButton1Click:Connect(function()
+            S.bossAlertOn = not S.bossAlertOn ; wbSet(S.bossAlertOn) ; saveCfg()
+        end)
+        local wbUrlFrame = urlFrame:Clone()
+        wbUrlFrame.Name = "WorldBossUrl"
+        wbUrlFrame.LayoutOrder = 61
+        wbUrlFrame.Parent = alertRows
+        local wbUrlBox = wbUrlFrame:FindFirstChildOfClass("TextBox")
+        if wbUrlBox then
+            wbUrlBox.Text = S.bossHookUrl or ""
+            wbUrlBox.PlaceholderText = "Paste Discord webhook URL for world boss alerts..."
+            wbUrlBox.FocusLost:Connect(function()
+                S.bossHookUrl = wbUrlBox.Text ; saveCfg()
+            end)
+        end
+        local WB_TEST_TEXT = "Test world boss alert"
+        local wbTestB = nativeBtn(alertRows, WB_TEST_TEXT, UDim2.new(1, 0, 0, 34), UDim2.fromOffset(0, 0))
+        wbTestB.LayoutOrder = 62
+        local wbTestLbl = wbTestB:FindFirstChild("Text", true) or wbTestB:FindFirstChildWhichIsA("TextLabel", true)
+        wbTestB.MouseButton1Click:Connect(function()
+            local ok, err = false, nil
+            if HUB.sendWorldBossTest then ok, err = HUB.sendWorldBossTest() end
+            if not wbTestLbl then return end
+            wbTestLbl.Text = ok and "Sent \xe2\x9c\x93" or (err == "Paste a valid https webhook URL first" and "Set URL first" or "Failed")
+            local tok = {} ; HUB.wbTestTok = tok
+            task.delay(1.8, function()
+                if wbTestLbl and HUB.wbTestTok == tok then wbTestLbl.Text = WB_TEST_TEXT end
+            end)
+        end)
+    end
 
     -- Page: Bosses -- quick toggles, the pick list, the global-stock line + hop.
     local bossRows = newPage(2, "Bosses", "Pick & outline", "Bosses", "Stick & outline the ones you pick")
@@ -2542,4 +2808,4 @@ local _guiOk, _guiErr = pcall(function()
 end)
 if not _guiOk then warn("[XuanBossStick] GUI build error: " .. tostring(_guiErr)) end
 
-print("[XuanBossStick] loaded | bosses=" .. tostring(#ROSTER) .. " | stickOn=" .. tostring(S.stickOn) .. " | gui=" .. tostring(_guiOk))
+print("[XuanBossStick] loaded | bosses=" .. tostring(#ROSTER) .. " | stickOn=" .. tostring(S.stickOn) .. " | worldBossAlert=" .. tostring(S.bossAlertOn) .. " | gui=" .. tostring(_guiOk))
