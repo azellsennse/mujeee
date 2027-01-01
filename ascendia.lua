@@ -1610,7 +1610,7 @@ pcall(setupDropAlert)
 local function setupWorldBossAlert()
     local RS = game:GetService("ReplicatedStorage")
     local worldBosses = {}
-    local floorBoss
+    local floorBoss, floorNum
     pcall(function()
         local data = RS:WaitForChild("Modules", 5):WaitForChild("Data", 5)
         local mobsData = data:WaitForChild("Mobs", 5)
@@ -1643,6 +1643,8 @@ local function setupWorldBossAlert()
                 floorBoss = packs.SummonBoss.Boss
             end
         end
+        local okProg, prog = pcall(require, data:FindFirstChild("Progression"))
+        if okProg and type(prog) == "table" then floorNum = tonumber(prog.CurrentFloor) end
     end)
     local KNOWN = {
         FireKing = { "Lord of Cinder", 50, "the Ember Clearing" },
@@ -1717,7 +1719,12 @@ local function setupWorldBossAlert()
             fields[#fields + 1] = { name = "Announcement", value = string.sub(rec.text, 1, 1000), inline = false }
         end
         local joinUrl = "https://www.roblox.com/games/start?placeId=" .. game.PlaceId .. "&gameInstanceId=" .. game.JobId
-        fields[#fields + 1] = { name = "Server", value = "[Join this server](" .. joinUrl .. ")\n`" .. game.JobId .. "`", inline = false }
+        local joinCode = floorNum and ("F" .. floorNum .. "_" .. game.JobId) or game.JobId
+        fields[#fields + 1] = {
+            name = "Join",
+            value = "`" .. joinCode .. "`\nPaste it in the hub: Alerts > Join server\n[Roblox link](" .. joinUrl .. ")",
+            inline = false,
+        }
         return {
             title = TITLES[rec.kind] or "World Boss",
             description = bossName and ("**" .. bossName .. "**") or nil,
@@ -1900,6 +1907,130 @@ local function serverHop()
     return ok
 end
 HUB.serverHop = serverHop
+
+do
+    local UUID = "%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x"
+
+    local function parseJoinInput(text)
+        local s = string.lower(tostring(text or ""))
+        local floor, job = string.match(s, "f(%d+)_(" .. UUID .. ")")
+        if job then return job, tonumber(floor) end
+        return string.match(s, UUID), nil, tonumber(string.match(s, "placeid=(%d+)"))
+    end
+    HUB.parseJoinInput = parseJoinInput
+
+    local function floorOfPlace(placeId)
+        if not placeId then return nil end
+        local found
+        pcall(function()
+            local beacons = require(RS_hop.Modules.Data.Beacons)
+            for worldId in pairs(beacons.Worlds) do
+                if tonumber(beacons.WorldPlace(worldId)) == placeId then
+                    found = tonumber(string.match(worldId, "^Floor(%d+)$"))
+                end
+            end
+        end)
+        return found
+    end
+
+    local function awaitRequest(payload, timeout)
+        local req = serversReq()
+        if not req then return nil end
+        local done, res = false, nil
+        local ok = pcall(function()
+            req:Request(payload)
+                :andThen(function(r) res = r ; done = true end)
+                :catch(function() done = true end)
+        end)
+        if not ok then return nil end
+        local t0 = os.clock()
+        while not done and os.clock() - t0 < timeout do task.wait(0.1) end
+        return res
+    end
+
+    local function findServer(list, job)
+        if type(list) ~= "table" or type(list.Servers) ~= "table" then return nil end
+        for _, s in ipairs(list.Servers) do
+            if type(s.K) == "string" and string.sub(string.lower(s.K), -#job) == job then return s end
+        end
+        return nil
+    end
+
+    local function worldOf(list, id)
+        for _, w in ipairs((type(list) == "table" and type(list.Worlds) == "table" and list.Worlds) or {}) do
+            if w.I == id then return w end
+        end
+        return nil
+    end
+
+    local function atBeacon()
+        local ok, here = pcall(function()
+            return require(RS_hop.Modules.Controllers.Beacons).Here()
+        end)
+        return ok and here ~= nil
+    end
+
+    local joining = false
+    HUB.joinByCode = function(text)
+        if joining then return false, "Already joining..." end
+        local job, floorHint, placeHint = parseJoinInput(text)
+        if not job then return false, "Paste a Job ID or join code" end
+        if job == string.lower(game.JobId) then return false, "You're already in that server" end
+        floorHint = floorHint or floorOfPlace(placeHint)
+        joining = true
+        local list = awaitRequest({ Action = "List", World = nil }, 10)
+        local entry = findServer(list, job)
+        if not entry and floorHint then
+            local scoped = awaitRequest({ Action = "List", World = "Floor" .. floorHint }, 10)
+            entry = findServer(scoped, job)
+            if type(list) ~= "table" then list = scoped end
+        elseif not entry and type(list) == "table" and type(list.Worlds) == "table" then
+            for _, w in ipairs(list.Worlds) do
+                local wf = tonumber(w.F)
+                if wf and wf < 100 and w.O and w.P then
+                    task.wait(0.5)
+                    local scoped = awaitRequest({ Action = "List", World = w.I }, 10)
+                    entry = findServer(scoped, job)
+                    if entry then break end
+                end
+            end
+        end
+        local function fail(msg) joining = false ; return false, msg end
+        if type(list) ~= "table" then return fail("Couldn't reach the server list") end
+        if not entry and floorHint then
+            entry = { K = "F" .. floorHint .. "_" .. job, F = floorHint, W = "Floor" .. floorHint }
+        end
+        if not entry then return fail("Not listed: paste the join code (F2_...) instead") end
+        if entry.H then return fail("You're already in that server") end
+        local world = worldOf(list, entry.W)
+        local floorLabel = (world and world.N) or ("Floor " .. tostring(entry.F))
+        if not (world and world.P) then return fail(floorLabel .. " is closed right now") end
+        if not world.O then return fail(floorLabel .. " isn't unlocked yet") end
+        if entry.N and entry.M and entry.N >= entry.M then
+            return fail("Server is full (" .. entry.N .. "/" .. entry.M .. ")")
+        end
+        if entry.F ~= list.Floor and not atBeacon() then
+            return fail("Stand at a Beacon to travel to " .. floorLabel)
+        end
+        local screen
+        pcall(function() screen = require(RS_hop.Modules.Controllers.FloorTravelScreen) end)
+        if screen then pcall(screen.Cover, entry.W) end
+        local res = awaitRequest({ Action = "Join", Server = entry.K }, 20)
+        if type(res) == "table" and res.ok then
+            task.delay(45, function()
+                joining = false
+                if screen then
+                    local up = false
+                    pcall(function() up = screen.IsUp() end)
+                    if up then pcall(screen.Hide) end
+                end
+            end)
+            return true, "Joining " .. floorLabel .. "..."
+        end
+        if screen then pcall(screen.Hide) end
+        return fail((type(res) == "table" and type(res.message) == "string" and res.message) or "Couldn't join that server")
+    end
+end
 
 -- ---------------------------------------------------------------- GUI (native skin)
 local _guiOk, _guiErr = pcall(function()
@@ -2538,6 +2669,40 @@ local _guiOk, _guiErr = pcall(function()
             task.delay(1.8, function()
                 if wbTestLbl and HUB.wbTestTok == tok then wbTestLbl.Text = WB_TEST_TEXT end
             end)
+        end)
+
+        local joinFrame = urlFrame:Clone()
+        joinFrame.Name = "JoinCode"
+        joinFrame.LayoutOrder = 63
+        joinFrame.Parent = alertRows
+        local joinBox = joinFrame:FindFirstChildOfClass("TextBox")
+        if joinBox then
+            joinBox.Text = ""
+            joinBox.PlaceholderText = "Paste Job ID / join code from the alert..."
+            joinBox.FocusLost:Connect(function()
+                local cleaned = string.gsub(joinBox.Text, "%s+", " ")
+                cleaned = string.gsub(cleaned, "^ ", "")
+                cleaned = string.gsub(cleaned, " $", "")
+                if cleaned ~= joinBox.Text then joinBox.Text = cleaned end
+            end)
+        end
+        local JOIN_TEXT = "Join server"
+        local joinB = nativeBtn(alertRows, JOIN_TEXT, UDim2.new(1, 0, 0, 34), UDim2.fromOffset(0, 0))
+        joinB.LayoutOrder = 64
+        local joinLbl = joinB:FindFirstChild("Text", true) or joinB:FindFirstChildWhichIsA("TextLabel", true)
+        local function flashJoin(msg, holdSeconds)
+            if not joinLbl then return end
+            joinLbl.Text = string.sub(tostring(msg), 1, 60)
+            local tok = {} ; HUB.joinTok = tok
+            task.delay(holdSeconds, function()
+                if joinLbl and HUB.joinTok == tok then joinLbl.Text = JOIN_TEXT end
+            end)
+        end
+        joinB.MouseButton1Click:Connect(function()
+            if not HUB.joinByCode then return end
+            flashJoin("Finding server...", 30)
+            local ok, msg = HUB.joinByCode(joinBox and joinBox.Text or "")
+            flashJoin(msg or (ok and "Joining..." or "Couldn't join"), ok and 45 or 3)
         end)
     end
 
